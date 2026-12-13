@@ -12,7 +12,7 @@ import {
   type ReportInput,
   type ServerMessage,
 } from "./protocol.ts";
-import { countryName, isSelectable } from "./countries.ts";
+import { countryName, isSelectable, normalizeCountryCodes } from "./countries.ts";
 
 export interface ConnectInput {
   id: string;
@@ -36,6 +36,7 @@ interface User {
   ipHash: string;
   send: (message: ServerMessage) => void;
   country: string | null;
+  preferredCountries: string[];
   searching: boolean;
   session: Session | null;
   held: Session | null;
@@ -56,6 +57,19 @@ export interface MatchmakerOptions {
 
 const BANNED_TEXT = "You can't connect right now. Try again later.";
 const LOOKING_TEXT = "Looking for a stranger…";
+
+function sameCountryList(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false;
+  const seen = new Set(a);
+  return b.every((code) => seen.has(code));
+}
+
+function mutuallyCompatible(a: User, b: User): boolean {
+  if (!a.country || !b.country) return false;
+  const aAccepts = a.preferredCountries.length === 0 || a.preferredCountries.includes(b.country);
+  const bAccepts = b.preferredCountries.length === 0 || b.preferredCountries.includes(a.country);
+  return aAccepts && bAccepts;
+}
 
 export class Matchmaker {
   private readonly users = new Map<string, User>();
@@ -91,6 +105,7 @@ export class Matchmaker {
       ipHash: input.ipHash,
       send,
       country: null,
+      preferredCountries: [],
       searching: false,
       session: null,
       held: null,
@@ -150,16 +165,18 @@ export class Matchmaker {
     return ids;
   }
 
-  join(id: string, country: unknown) {
+  join(id: string, country: unknown, preferredCountries?: unknown) {
     const user = this.users.get(id);
     if (!user || user.session) return;
     if (typeof country !== "string" || !isSelectable(country)) {
       this.emit(user, { type: "error", code: "country", text: "Choose a country from the list." });
       return;
     }
-    if (user.searching && user.country === country) return;
+    const nextPreferred = normalizeCountryCodes(preferredCountries);
+    if (user.searching && user.country === country && sameCountryList(user.preferredCountries, nextPreferred)) return;
     this.dequeue(user);
     user.country = country;
+    user.preferredCountries = nextPreferred;
     this.beginSearch(user, []);
   }
 
@@ -372,7 +389,7 @@ export class Matchmaker {
     user.held = null;
     user.session = null;
     if (!user.country) return;
-    const match = this.takePartner(user.id);
+    const match = this.takePartner(user);
     this.status(user, "searching");
     for (const line of intro) this.emit(user, { type: "system", text: line });
     if (match) {
@@ -409,12 +426,25 @@ export class Matchmaker {
     }
   }
 
-  private takePartner(selfId: string): User | null {
-    while (this.queue.length) {
-      const id = this.queue.shift();
-      if (!id || id === selfId) continue;
+  private takePartner(self: User): User | null {
+    let index = 0;
+    while (index < this.queue.length) {
+      const id = this.queue[index];
+      if (!id || id === self.id) {
+        index += 1;
+        continue;
+      }
       const other = this.users.get(id);
-      if (!other || !other.searching || other.session) continue;
+      if (!other || !other.searching || other.session || !other.country) {
+        this.queue.splice(index, 1);
+        if (other) other.searching = false;
+        continue;
+      }
+      if (!mutuallyCompatible(self, other)) {
+        index += 1;
+        continue;
+      }
+      this.queue.splice(index, 1);
       other.searching = false;
       return other;
     }
@@ -422,8 +452,7 @@ export class Matchmaker {
   }
 
   private dequeue(user: User) {
-    const index = this.queue.indexOf(user.id);
-    if (index >= 0) this.queue.splice(index, 1);
+    this.queue = this.queue.filter((id) => id !== user.id);
     user.searching = false;
   }
 

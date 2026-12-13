@@ -1,6 +1,6 @@
 # Afar
 
-Afar is a small text chat with a stranger from anywhere. Each person picks their own country, and that country is shown to the stranger they match with. There is no camera, no voice, and no account.
+Afar is a small text chat with a stranger from anywhere. Each person picks their own country, and that country is shown to the stranger they match with. They can chat with people from anywhere, or choose the countries they are willing to meet. There is no camera, no voice, and no account.
 
 The number of people online, when it is shown, is the number of open connections on this server.
 
@@ -21,8 +21,10 @@ Open http://localhost:8080. Put a long value in `ADMIN_PASSWORD` before using `/
 
 ## How matching works
 
-- Everyone waiting is in one queue, so a person in Japan can match a person in Canada.
-- Each person sees the other's country: "Connected with a stranger · Canada".
+- You choose your country. The stranger you match with sees it: "Connected with a stranger · Canada".
+- **Chat with** defaults to Anywhere, an empty preference that matches any country. That is the largest pool.
+- You can add one or more countries instead. Two people match only when each accepts the other's country. The first compatible person waiting is chosen.
+- A person in Japan who left Chat with on Anywhere can still match a person in Canada.
 - Skip asks you to confirm (`Sure?`, or Escape twice) so a good conversation is not dropped by accident. The other person sees “Stranger disconnected”, and you start looking again.
 - After a chat ends, Next looks for another stranger with one click.
 - Closing the tab or dropping the network ends the chat and tells the other person.
@@ -35,7 +37,7 @@ During a chat, and while the transcript is still on screen after the other perso
 
 - time, the reporter's country, the stranger's country, reason, and note
 - the transcript, labeled from the reporter’s side
-- the reported connection’s IP and a salted hash of both IPs
+- the reported connection’s IP (shown as the offender IP) and a salted hash of both IPs
 
 The chat ends. The other person is told the stranger disconnected, not that they were reported. The reporter can click Next.
 
@@ -49,8 +51,8 @@ If email settings are missing, the report is still saved and nothing is sent.
 
 - If `ADMIN_PASSWORD` is unset, the page says admin is turned off and does not show reports.
 - With a password set, sign in sets an HttpOnly session cookie.
-- Reports are listed newest first. You can mark one resolved, delete it, or ban the reported IP for 24 hours.
-- A ban is checked when a connection opens and when someone is matched. Active bans can be lifted from the same page.
+- Reports are listed newest first. Each one shows the offender IP and its hash. You can mark one resolved, delete it, or ban that IP for 24 hours.
+- Active bans list the offender IP next to its hash. Lift ban removes that IP. A ban is checked when a connection opens and when someone is matched.
 
 ## Email
 
@@ -142,4 +144,4 @@ npm run typecheck
 npm run e2e
 ```
 
-`npm test` covers cross-country matching, the country shown to each person, skip and next, disconnects, rate limits, report storage, admin sign-in, resolve, delete, the 24-hour IP ban, and email that does nothing until it is configured. The browser script needs Playwright’s Chromium (`npx playwright install chromium`) and checks two pages matching, typing, messaging, and Skip.
+`npm test` covers cross-country matching, country preferences (Anywhere, several countries, and mutual acceptance), the country shown to each person, skip and next, disconnects, rate limits, report storage, the offender IP on reports and bans, admin sign-in, resolve, delete, the 24-hour IP ban, proxy client IPs, and email that does nothing until it is configured. The browser script needs Playwright’s Chromium (`npx playwright install chromium`) and checks two pages matching, typing, messaging, and Skip.

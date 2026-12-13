@@ -22,13 +22,14 @@ export async function startTestServer(options?: {
   password?: string;
   mailer?: Mailer;
   env?: Record<string, string | undefined>;
+  trustProxy?: boolean;
 }): Promise<TestServer> {
   const dataDir = await mkdtemp(path.join(tmpdir(), "afar-"));
   const app = await createApp({
     dataDir,
     publicDir: path.join(root, "src/client"),
     adminPassword: options?.password,
-    trustProxy: false,
+    trustProxy: options?.trustProxy ?? false,
     env: { IP_HASH_SALT: "test-salt", ...options?.env },
     mailer: options?.mailer,
   });
@@ -55,8 +56,8 @@ export class Sock {
   private readonly waiters: Array<{ pred: (message: ServerMessage) => boolean; resolve: (message: ServerMessage) => void; reject: (error: Error) => void }> = [];
   readonly ws: WebSocket;
 
-  constructor(url: string) {
-    this.ws = new WebSocket(url);
+  constructor(url: string, headers?: Record<string, string>) {
+    this.ws = new WebSocket(url, headers ? { headers } : undefined);
     this.ws.on("message", (data) => {
       const message = JSON.parse(data.toString()) as ServerMessage;
       this.log.push(message);

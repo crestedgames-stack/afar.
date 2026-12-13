@@ -79,15 +79,23 @@ try {
   if (/18\+|under-18|NSFW|dating/i.test(landingText)) throw new Error("landing copy drifted");
 
   await pickCountry(phone, "japa", "Japan");
+  if (!(await phone.getByTestId("preferred-anywhere-chip").innerText()).includes("Anywhere")) {
+    throw new Error("Anywhere is not the default");
+  }
+  await pickPreferred(phone, "cana", "Canada");
   await phone.reload();
   if (!(await phone.getByTestId("country-button").innerText()).includes("Japan")) {
     throw new Error("country was not remembered");
+  }
+  if (!(await phone.getByTestId("preferred-chip").innerText()).includes("Canada")) {
+    throw new Error("chat-with country was not remembered");
   }
   await phone.screenshot({ path: path.join(artifacts, "landing_mobile.png") });
   await phone.getByTestId("start").click();
   await phone.getByTestId("status").getByText("Looking for a stranger…").waitFor();
 
   await pickCountry(desk, "cana", "Canada");
+  await pickPreferred(desk, "japa", "Japan");
   await desk.getByTestId("start").click();
   await phone.getByTestId("status").getByText("Connected with a stranger · Canada").waitFor();
   await desk.getByTestId("status").getByText("Connected with a stranger · Japan").waitFor();
@@ -160,6 +168,17 @@ try {
 } finally {
   server.kill("SIGTERM");
   await rm(dataDir, { recursive: true, force: true });
+}
+
+async function pickPreferred(page, query, name) {
+  const search = page.getByTestId("preferred-search");
+  await search.click();
+  await search.fill(query);
+  await page.getByTestId("preferred-option").filter({ hasText: name }).click();
+  if ((await page.getByTestId("preferred-chip").filter({ hasText: name }).count()) !== 1) {
+    throw new Error(`failed to add ${name}`);
+  }
+  await page.keyboard.press("Escape");
 }
 
 async function pickCountry(page, query, name) {
