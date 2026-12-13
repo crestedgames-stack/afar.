@@ -1,7 +1,10 @@
 import { randomUUID } from "node:crypto";
+import { connectionLabel, languageName, normalizeLanguage } from "./languages.ts";
+import { pickIcebreaker } from "./questions.ts";
 import {
   MESSAGE_MAX,
   NOTE_MAX,
+  QUESTION_COOLDOWN_MS,
   RATE_LIMIT,
   RATE_WINDOW_MS,
   REPORTS_PER_HOUR,
@@ -9,8 +12,10 @@ import {
   TYPING_IDLE_MS,
   isReportReason,
   sanitizeText,
+  type IcebreakerLabel,
   type ReportInput,
   type ServerMessage,
+  type TranscriptLine,
 } from "./protocol.ts";
 import { countryName, isSelectable, normalizeCountryCodes } from "./countries.ts";
 
@@ -20,14 +25,34 @@ export interface ConnectInput {
   ipHash: string;
 }
 
+interface DeliveredTranslation {
+  text: string;
+  sourceLanguage: string;
+  targetLanguage: string;
+}
+
+interface SessionMessage {
+  fromId: string;
+  kind: "chat" | "icebreaker";
+  text: string;
+  at: string;
+  translations: Record<string, DeliveredTranslation>;
+}
+
 interface Session {
   id: string;
   countries: Record<string, string>;
+  languages: Record<string, string>;
+  autoTranslate: Record<string, boolean>;
   a: string;
   b: string;
   ips: Record<string, { ip: string; ipHash: string }>;
-  messages: { fromId: string; text: string; at: string }[];
+  messages: SessionMessage[];
   reportedBy: Set<string>;
+  usedQuestions: Set<string>;
+  lastQuestion: string | null;
+  questionReadyAt: number;
+  tail: Promise<void>;
 }
 
 interface User {
@@ -37,6 +62,8 @@ interface User {
   send: (message: ServerMessage) => void;
   country: string | null;
   preferredCountries: string[];
+  language: string;
+  autoTranslate: boolean;
   searching: boolean;
   session: Session | null;
   held: Session | null;
@@ -53,6 +80,9 @@ export interface MatchmakerOptions {
   reportsPerIpPerHour?: number;
   isBanned?: (ip: string) => boolean;
   onReport?: (report: ReportInput) => Promise<void>;
+  random?: () => number;
+  questionCooldownMs?: number;
+  translate?: (text: string, from: string, to: string) => Promise<{ text: string; translated: boolean }>;
 }
 
 const BANNED_TEXT = "You can't connect right now. Try again later.";
@@ -82,6 +112,9 @@ export class Matchmaker {
   private readonly reportsPerIpPerHour: number;
   private readonly isBanned: (ip: string) => boolean;
   private readonly onReport?: (report: ReportInput) => Promise<void>;
+  private readonly random: () => number;
+  private readonly questionCooldownMs: number;
+  private readonly translate?: (text: string, from: string, to: string) => Promise<{ text: string; translated: boolean }>;
 
   constructor(options: MatchmakerOptions = {}) {
     this.now = options.now ?? (() => Date.now());
@@ -91,6 +124,9 @@ export class Matchmaker {
     this.reportsPerIpPerHour = options.reportsPerIpPerHour ?? REPORTS_PER_HOUR;
     this.isBanned = options.isBanned ?? (() => false);
     this.onReport = options.onReport;
+    this.random = options.random ?? Math.random;
+    this.questionCooldownMs = options.questionCooldownMs ?? QUESTION_COOLDOWN_MS;
+    this.translate = options.translate;
   }
 
   connect(input: ConnectInput, send: (message: ServerMessage) => void): { banned: boolean } {
@@ -106,6 +142,8 @@ export class Matchmaker {
       send,
       country: null,
       preferredCountries: [],
+      language: "en",
+      autoTranslate: true,
       searching: false,
       session: null,
       held: null,
@@ -165,7 +203,7 @@ export class Matchmaker {
     return ids;
   }
 
-  join(id: string, country: unknown, preferredCountries?: unknown) {
+  join(id: string, country: unknown, preferredCountries?: unknown, language?: unknown, autoTranslate?: unknown) {
     const user = this.users.get(id);
     if (!user || user.session) return;
     if (typeof country !== "string" || !isSelectable(country)) {
@@ -173,10 +211,20 @@ export class Matchmaker {
       return;
     }
     const nextPreferred = normalizeCountryCodes(preferredCountries);
-    if (user.searching && user.country === country && sameCountryList(user.preferredCountries, nextPreferred)) return;
+    const nextLanguage = normalizeLanguage(language);
+    const nextAuto = autoTranslate !== false;
+    if (
+      user.searching
+      && user.country === country
+      && sameCountryList(user.preferredCountries, nextPreferred)
+      && user.language === nextLanguage
+      && user.autoTranslate === nextAuto
+    ) return;
     this.dequeue(user);
     user.country = country;
     user.preferredCountries = nextPreferred;
+    user.language = nextLanguage;
+    user.autoTranslate = nextAuto;
     this.beginSearch(user, []);
   }
 
@@ -233,9 +281,59 @@ export class Matchmaker {
     }
     user.sentAt.push(now);
     this.silence(user);
-    user.session.messages.push({ fromId: user.id, text: cleaned.text, at: new Date(now).toISOString() });
-    if (user.session.messages.length > TRANSCRIPT_MAX) user.session.messages.shift();
-    this.emit(partner, { type: "chat", text: cleaned.text });
+    const session = user.session;
+    const fromLang = session.languages[user.id] ?? "en";
+    const toLang = session.languages[partner.id] ?? "en";
+    const body = cleaned.text;
+    const partnerId = partner.id;
+    if (!this.translate || fromLang === toLang || session.autoTranslate[partnerId] === false) {
+      this.recordChat(session, user.id, partnerId, body);
+      return;
+    }
+    const snapshot = session.id;
+    this.enqueue(session, async () => {
+      const still = this.users.get(partnerId);
+      if (!still || still.session?.id !== snapshot) return;
+      const target = session.languages[partnerId] ?? toLang;
+      let translation: DeliveredTranslation | undefined;
+      if (session.autoTranslate[partnerId] !== false && fromLang !== target && this.translate) {
+        try {
+          const result = await this.translate(body, fromLang, target);
+          if (result.translated && result.text.trim() && result.text !== body) {
+            translation = { text: result.text, sourceLanguage: fromLang, targetLanguage: target };
+          }
+        } catch {
+          translation = undefined;
+        }
+      }
+      const current = this.users.get(partnerId);
+      if (!current || current.session?.id !== snapshot) return;
+      this.recordChat(session, user.id, partnerId, body, translation);
+    });
+  }
+
+  nextQuestion(id: string) {
+    const session = this.users.get(id)?.session;
+    if (!session) return;
+    if (this.now() < session.questionReadyAt) return;
+    this.beginQuestion(session, "New question");
+  }
+
+  setAutoTranslate(id: string, enabled: boolean) {
+    const user = this.users.get(id);
+    if (!user) return;
+    user.autoTranslate = enabled;
+    if (user.session) user.session.autoTranslate[user.id] = enabled;
+  }
+
+  /** Resolves when in-flight translations for current rooms have been delivered. */
+  async idle(): Promise<void> {
+    const seen = new Set<Session>();
+    for (const user of this.users.values()) {
+      if (user.session) seen.add(user.session);
+      if (user.held) seen.add(user.held);
+    }
+    await Promise.all([...seen].map((session) => this.drain(session)));
   }
 
   typing(id: string, active: boolean) {
@@ -317,6 +415,11 @@ export class Matchmaker {
       this.emit(user, { type: "error", code: "report_failed", text: "Couldn't save the report. Try again." });
       return;
     }
+    await this.drain(session);
+    if (session.reportedBy.has(user.id)) {
+      this.emit(user, { type: "error", code: "already_reported", text: "You already reported this chat." });
+      return;
+    }
     const input: ReportInput = {
       reporterCountry,
       reporterCountryName: countryName(reporterCountry),
@@ -324,11 +427,7 @@ export class Matchmaker {
       reportedCountryName: countryName(reportedCountry),
       reason,
       note: noteText,
-      transcript: session.messages.map((line) => ({
-        from: line.fromId === user.id ? "reporter" : "stranger",
-        text: line.text,
-        at: line.at,
-      })),
+      transcript: this.transcriptFor(session, user.id),
       reporterIpHash: self.ipHash,
       reportedIpHash: reported.ipHash,
       reportedIp: reported.ip,
@@ -406,6 +505,8 @@ export class Matchmaker {
     const session: Session = {
       id: randomUUID(),
       countries: { [a.id]: a.country, [b.id]: b.country },
+      languages: { [a.id]: a.language, [b.id]: b.language },
+      autoTranslate: { [a.id]: a.autoTranslate, [b.id]: b.autoTranslate },
       a: a.id,
       b: b.id,
       ips: {
@@ -414,16 +515,29 @@ export class Matchmaker {
       },
       messages: [],
       reportedBy: new Set(),
+      usedQuestions: new Set(),
+      lastQuestion: null,
+      questionReadyAt: 0,
+      tail: Promise.resolve(),
     };
     for (const user of [a, b]) {
       const otherId = user.id === a.id ? b.id : a.id;
       const otherCountry = session.countries[otherId] ?? "";
+      const otherLanguage = session.languages[otherId] ?? "en";
+      const selfLanguage = session.languages[user.id] ?? "en";
       user.searching = false;
       user.held = null;
       user.session = session;
-      this.status(user, "connected", otherCountry);
-      this.emit(user, { type: "system", text: `Connected with a stranger · ${countryName(otherCountry)}` });
+      this.status(user, "connected", otherCountry, undefined, otherLanguage);
+      this.emit(user, {
+        type: "system",
+        text: connectionLabel(
+          countryName(otherCountry),
+          selfLanguage !== otherLanguage ? languageName(otherLanguage) : null,
+        ),
+      });
     }
+    this.beginQuestion(session, "Icebreaker");
   }
 
   private takePartner(self: User): User | null {
@@ -501,12 +615,155 @@ export class Matchmaker {
     this.reportLog.set(ip, recent);
   }
 
-  private status(user: User, state: "searching" | "connected" | "ended", country?: string, endReason?: "partner" | "you" | "report") {
+  private status(
+    user: User,
+    state: "searching" | "connected" | "ended",
+    country?: string,
+    endReason?: "partner" | "you" | "report",
+    language?: string,
+  ) {
     this.emit(user, {
       type: "status",
       state,
       ...(country ? { country, countryName: countryName(country) } : {}),
+      ...(language ? { language, languageName: languageName(language) } : {}),
       endReason,
+    });
+  }
+
+  private enqueue(session: Session, task: () => Promise<void>) {
+    const run = session.tail.then(task, task);
+    session.tail = run.then(() => undefined, () => undefined);
+  }
+
+  private async drain(session: Session) {
+    let cursor = session.tail;
+    for (;;) {
+      await cursor;
+      if (session.tail === cursor) return;
+      cursor = session.tail;
+    }
+  }
+
+  private recordChat(
+    session: Session,
+    fromId: string,
+    partnerId: string,
+    text: string,
+    translation?: DeliveredTranslation,
+  ) {
+    const translations: Record<string, DeliveredTranslation> = {};
+    if (translation) translations[partnerId] = translation;
+    session.messages.push({
+      fromId,
+      kind: "chat",
+      text,
+      at: new Date(this.now()).toISOString(),
+      translations,
+    });
+    if (session.messages.length > TRANSCRIPT_MAX) session.messages.shift();
+    const partner = this.users.get(partnerId);
+    if (!partner || partner.session?.id !== session.id) return;
+    if (translation) {
+      this.emit(partner, {
+        type: "chat",
+        text,
+        originalText: text,
+        translatedText: translation.text,
+        sourceLanguage: translation.sourceLanguage,
+      });
+      return;
+    }
+    this.emit(partner, { type: "chat", text });
+  }
+
+  private beginQuestion(session: Session, label: IcebreakerLabel) {
+    const picked = pickIcebreaker(session.usedQuestions, session.lastQuestion, this.random);
+    session.usedQuestions = picked.used;
+    session.lastQuestion = picked.text;
+    session.questionReadyAt = this.now() + this.questionCooldownMs;
+    const text = picked.text;
+    const groups = new Map<string, string[]>();
+    if (this.translate) {
+      for (const id of [session.a, session.b]) {
+        const language = session.languages[id] ?? "en";
+        if (language === "en" || session.autoTranslate[id] === false) continue;
+        const ids = groups.get(language) ?? [];
+        ids.push(id);
+        groups.set(language, ids);
+      }
+    }
+    if (groups.size === 0) {
+      this.publishIcebreaker(session, text, label, new Map());
+      return;
+    }
+    this.enqueue(session, async () => {
+      const translations = new Map<string, DeliveredTranslation>();
+      await Promise.all([...groups.entries()].map(async ([language, ids]) => {
+        const active = ids.filter((id) => session.autoTranslate[id] !== false);
+        if (active.length === 0 || !this.translate) return;
+        try {
+          const result = await this.translate(text, "en", language);
+          if (!result.translated || !result.text.trim() || result.text === text) return;
+          for (const id of active) {
+            translations.set(id, { text: result.text, sourceLanguage: "en", targetLanguage: language });
+          }
+        } catch {
+          /* The English question is still delivered. */
+        }
+      }));
+      this.publishIcebreaker(session, text, label, translations);
+    });
+  }
+
+  private publishIcebreaker(
+    session: Session,
+    text: string,
+    label: IcebreakerLabel,
+    translations: Map<string, DeliveredTranslation>,
+  ) {
+    const present = [session.a, session.b].some((id) => this.users.get(id)?.session?.id === session.id);
+    if (!present) return;
+    const stored: Record<string, DeliveredTranslation> = {};
+    for (const [id, value] of translations) stored[id] = value;
+    session.messages.push({
+      fromId: "",
+      kind: "icebreaker",
+      text,
+      at: new Date(this.now()).toISOString(),
+      translations: stored,
+    });
+    if (session.messages.length > TRANSCRIPT_MAX) session.messages.shift();
+    for (const id of [session.a, session.b]) {
+      const user = this.users.get(id);
+      if (!user || user.session?.id !== session.id) continue;
+      const translation = translations.get(id);
+      this.emit(user, translation
+        ? { type: "icebreaker", text, label, translatedText: translation.text, sourceLanguage: "en" }
+        : { type: "icebreaker", text, label });
+    }
+  }
+
+  private transcriptFor(session: Session, viewerId: string): TranscriptLine[] {
+    const partnerId = session.a === viewerId ? session.b : session.a;
+    return session.messages.map((line) => {
+      const translation = line.kind === "icebreaker"
+        ? line.translations[viewerId]
+        : line.fromId === viewerId
+          ? line.translations[partnerId]
+          : line.translations[viewerId];
+      return {
+        from: line.kind === "icebreaker" ? "icebreaker" : line.fromId === viewerId ? "reporter" : "stranger",
+        text: line.text,
+        at: line.at,
+        ...(translation
+          ? {
+              translatedText: translation.text,
+              sourceLanguage: translation.sourceLanguage,
+              targetLanguage: translation.targetLanguage,
+            }
+          : {}),
+      };
     });
   }
 

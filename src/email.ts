@@ -1,4 +1,5 @@
-import { reasonLabel, type ReportRecord } from "./protocol.ts";
+import { languageName } from "./languages.ts";
+import { reasonLabel, transcriptSpeaker, type ReportRecord } from "./protocol.ts";
 import { sendSmtp } from "./smtp.ts";
 
 export type EmailResult =
@@ -54,8 +55,11 @@ export function emailText(report: ReportRecord): string {
     lines.push("(no messages)");
   } else {
     for (const line of report.transcript) {
-      const who = line.from === "reporter" ? "Reporter" : "Stranger";
-      lines.push(`${who}: ${line.text}`);
+      lines.push(`${transcriptSpeaker(line.from)}: ${line.text}`);
+      if (line.translatedText) {
+        const into = line.targetLanguage ? languageName(line.targetLanguage) : "translation";
+        lines.push(`  Translated (${into}): ${line.translatedText}`);
+      }
     }
   }
   return lines.join("\n");

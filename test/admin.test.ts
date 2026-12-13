@@ -39,6 +39,31 @@ test("admin HTML escapes transcript text", () => {
   assert.doesNotMatch(html, /<img src=x/);
 });
 
+test("admin transcripts label icebreakers and escaped translations", () => {
+  const html = renderAdmin({
+    reports: [report({
+      transcript: [
+        {
+          from: "icebreaker",
+          text: "Do you like anime?",
+          at: "2026-12-13T05:04:01.000Z",
+          translatedText: "<b>¿Te gusta el anime?</b>",
+          sourceLanguage: "en",
+          targetLanguage: "es",
+        },
+        { from: "stranger", text: "hello", at: "2026-12-13T05:04:02.000Z" },
+      ],
+    })],
+    bans: [],
+    notice: null,
+  });
+  assert.match(html, />Icebreaker</);
+  assert.match(html, /Do you like anime\?/);
+  assert.match(html, /Translated · Spanish: &lt;b&gt;¿Te gusta el anime\?&lt;\/b&gt;/);
+  assert.doesNotMatch(html, /<b>¿Te gusta/);
+  assert.match(html, />Stranger</);
+});
+
 test("admin labels the offender IP on the report and the active ban", () => {
   const html = renderAdmin({
     reports: [report({ reportedIp: "198.51.100.77<img>", reportedIpHash: "f".repeat(64) })],

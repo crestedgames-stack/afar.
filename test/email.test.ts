@@ -26,6 +26,27 @@ function sample(): ReportRecord {
   };
 }
 
+test("email includes icebreakers and translations beside the original text", () => {
+  const text = emailText({
+    ...sample(),
+    transcript: [
+      {
+        from: "icebreaker",
+        text: "Do you like anime?",
+        at: "2026-12-13T05:00:00.000Z",
+        translatedText: "¿Te gusta el anime?",
+        sourceLanguage: "en",
+        targetLanguage: "es",
+      },
+      { from: "stranger", text: "hello <b>", at: "2026-12-13T05:00:02.000Z", translatedText: "hola <b>", sourceLanguage: "en", targetLanguage: "es" },
+    ],
+  });
+  assert.match(text, /Icebreaker: Do you like anime\?/);
+  assert.match(text, /Translated \(Spanish\): ¿Te gusta el anime\?/);
+  assert.match(text, /Stranger: hello <b>/);
+  assert.match(text, /Translated \(Spanish\): hola <b>/);
+});
+
 test("email is a no-op when it is not configured", async () => {
   let called = false;
   const mailer = createMailer({}, {

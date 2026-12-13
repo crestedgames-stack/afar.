@@ -1,4 +1,5 @@
-import { reasonLabel, type ReportRecord } from "./protocol.ts";
+import { languageName } from "./languages.ts";
+import { reasonLabel, transcriptSpeaker, type ReportRecord } from "./protocol.ts";
 import type { BanRecord } from "./store.ts";
 
 export function escapeHtml(value: string): string {
@@ -88,8 +89,11 @@ function transcript(report: ReportRecord): string {
     return `<p class="quiet">No messages were sent.</p>`;
   }
   const items = report.transcript.map((line) => {
-    const who = line.from === "reporter" ? "Reporter" : "Stranger";
-    return `<li><span class="who">${who}</span><span class="said">${escapeHtml(line.text)}</span></li>`;
+    const who = transcriptSpeaker(line.from);
+    const translated = line.translatedText
+      ? `<span class="quiet translated-line">Translated${line.targetLanguage ? ` · ${escapeHtml(languageName(line.targetLanguage))}` : ""}: ${escapeHtml(line.translatedText)}</span>`
+      : "";
+    return `<li><span class="who">${who}</span><span class="said">${escapeHtml(line.text)}</span>${translated}</li>`;
   }).join("");
   return `<ol class="transcript">${items}</ol>`;
 }

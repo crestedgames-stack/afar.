@@ -7,6 +7,7 @@ import { WebSocket } from "ws";
 import { createApp, type RunningApp } from "../src/app.ts";
 import type { Mailer } from "../src/email.ts";
 import type { ClientMessage, ServerMessage } from "../src/protocol.ts";
+import type { Translator } from "../src/translate.ts";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 
@@ -23,6 +24,7 @@ export async function startTestServer(options?: {
   mailer?: Mailer;
   env?: Record<string, string | undefined>;
   trustProxy?: boolean;
+  translator?: Translator;
 }): Promise<TestServer> {
   const dataDir = await mkdtemp(path.join(tmpdir(), "afar-"));
   const app = await createApp({
@@ -32,6 +34,7 @@ export async function startTestServer(options?: {
     trustProxy: options?.trustProxy ?? false,
     env: { IP_HASH_SALT: "test-salt", ...options?.env },
     mailer: options?.mailer,
+    translator: options?.translator,
   });
   await new Promise<void>((resolve) => {
     app.server.listen(0, "127.0.0.1", () => resolve());
