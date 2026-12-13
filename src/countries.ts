@@ -222,6 +222,21 @@ export function isSelectable(code: string): boolean {
   return COUNTRIES.some((country) => country.code === code);
 }
 
+/** Valid, de-duplicated country codes. Non-arrays and invalid codes are dropped. */
+export function normalizeCountryCodes(input: unknown): string[] {
+  if (!Array.isArray(input)) return [];
+  const seen = new Set<string>();
+  const codes: string[] = [];
+  const scanLimit = Math.min(input.length, 2000);
+  for (let i = 0; i < scanLimit && codes.length < COUNTRIES.length; i += 1) {
+    const item = input[i];
+    if (typeof item !== "string" || !isSelectable(item) || seen.has(item)) continue;
+    seen.add(item);
+    codes.push(item);
+  }
+  return codes;
+}
+
 export function countryName(code: string): string {
   return COUNTRIES.find((country) => country.code === code)?.name ?? code;
 }

@@ -106,11 +106,14 @@ export function renderAdmin(input: {
         <h2>Active bans</h2>
         <ul>
           ${input.bans.map((ban) => `<li>
-            <code>${escapeHtml(ban.ip)}</code>
-            <span class="quiet">until ${escapeHtml(formatUtc(ban.until))}</span>
+            <div class="ban-copy">
+              <p class="offender-ip">Offender IP: <code>${escapeHtml(ban.ip)}</code></p>
+              <p class="quiet hash-line">IP hash: <code>${escapeHtml(ban.ipHash)}</code></p>
+              <p class="quiet">until ${escapeHtml(formatUtc(ban.until))}</p>
+            </div>
             <form method="post" action="/admin/bans/lift">
               <input type="hidden" name="ip" value="${escapeHtml(ban.ip)}">
-              <button class="btn ghost" type="submit">Lift ban</button>
+              <button class="btn ghost" type="submit" aria-label="Lift ban for ${escapeHtml(ban.ip)}">Lift ban</button>
             </form>
           </li>`).join("")}
         </ul>
@@ -132,7 +135,8 @@ export function renderAdmin(input: {
             <span class="pill ${report.status}">${report.status === "open" ? "Open" : "Resolved"}</span>
           </header>
           <p>${report.note ? escapeHtml(report.note) : `<span class="quiet">No note</span>`}</p>
-          <p class="quiet">Reported IP <code title="${escapeHtml(report.reportedIpHash)}">${escapeHtml(report.reportedIp)}</code> · hash ${escapeHtml(report.reportedIpHash.slice(0, 16))}</p>
+          <p class="offender-ip">Offender IP: <code>${escapeHtml(report.reportedIp)}</code></p>
+          <p class="quiet hash-line">IP hash: <code>${escapeHtml(report.reportedIpHash)}</code></p>
           ${banNote}
           <details>
             <summary>Transcript (${report.transcript.length})</summary>

@@ -1,4 +1,4 @@
-import { COUNTRIES, countryMatches, countryName, flagEmoji } from "../countries.ts";
+import { COUNTRIES, countryMatches, countryName, flagEmoji, normalizeCountryCodes } from "../countries.ts";
 import {
   MESSAGE_MAX,
   NOTE_MAX,
@@ -8,6 +8,7 @@ import {
 } from "../protocol.ts";
 
 const COUNTRY_KEY = "afar.country";
+const PREFERRED_KEY = "afar.preferredCountries";
 const THEME_KEY = "afar.theme";
 
 type Phase = "landing" | "searching" | "chat" | "ended";
@@ -40,6 +41,7 @@ const view: HTMLElement = found;
 
 let phase: Phase = "landing";
 let selected = loadCountry();
+let preferred = loadPreferred();
 let theme = loadTheme();
 let countryLabel = "";
 let endReason: EndReason | null = null;
@@ -63,11 +65,21 @@ let chat: ChatUi | null = null;
 let onlineEl: HTMLElement | null = null;
 let countryButton: HTMLButtonElement | null = null;
 let countryOpen = false;
+let preferredOpen = false;
+let countryWrap: HTMLElement | null = null;
+let preferredWrap: HTMLElement | null = null;
+let closeCountryPanel: (focus?: boolean) => void = () => {};
+let closePreferredPanel = () => {};
 let reportOpen = false;
 let reportBackdrop: HTMLElement | null = null;
 let landingNote = "";
 
 applyTheme(theme);
+document.addEventListener("click", (event) => {
+  if (!(event.target instanceof Node)) return;
+  if (countryOpen && countryWrap && !countryWrap.contains(event.target)) closeCountryPanel();
+  if (preferredOpen && preferredWrap && !preferredWrap.contains(event.target)) closePreferredPanel();
+});
 showLanding();
 connectSocket();
 
@@ -75,6 +87,20 @@ function loadCountry(): string | null {
   const saved = storageGet(COUNTRY_KEY);
   if (saved && COUNTRIES.some((country) => country.code === saved)) return saved;
   return null;
+}
+
+function loadPreferred(): string[] {
+  const saved = storageGet(PREFERRED_KEY);
+  if (!saved) return [];
+  try {
+    return normalizeCountryCodes(JSON.parse(saved));
+  } catch {
+    return [];
+  }
+}
+
+function savePreferred(codes: string[]) {
+  storageSet(PREFERRED_KEY, JSON.stringify(codes));
 }
 
 function loadTheme(): ThemeChoice {
@@ -144,7 +170,8 @@ function buildLanding(): HTMLElement {
   label.textContent = "Your country";
   const combo = buildCountryCombo();
   const hint = el("p", "hint");
-  hint.textContent = "Shown to the stranger you match with.";
+  hint.textContent = "Where you're from. Shown to the stranger you match with.";
+  const chatWith = buildPreferredPicker();
   const start = button("Start chatting", "btn primary");
   start.dataset.testid = "start";
   start.disabled = selected === null;
@@ -170,13 +197,14 @@ function buildLanding(): HTMLElement {
   themeBtn.dataset.testid = "theme";
   themeBtn.addEventListener("click", cycleTheme);
   footer.append(onlineEl, themeBtn);
-  card.append(title, lede, label, combo, hint, start, guidelines, note, footer);
+  card.append(title, lede, label, combo, hint, chatWith, start, guidelines, note, footer);
   main.append(card);
   return main;
 }
 
 function buildCountryCombo(): HTMLElement {
   const wrap = el("div", "combo");
+  countryWrap = wrap;
   countryButton = button("", "country-trigger");
   countryButton.id = "country-button";
   countryButton.dataset.testid = "country-button";
@@ -237,6 +265,7 @@ function buildCountryCombo(): HTMLElement {
   };
 
   const openCountry = () => {
+    closePreferredPanel();
     countryOpen = true;
     panel.hidden = false;
     countryButton?.setAttribute("aria-expanded", "true");
@@ -246,11 +275,11 @@ function buildCountryCombo(): HTMLElement {
     search.focus();
   };
 
-  const closeCountryPanel = () => {
+  closeCountryPanel = (focus = true) => {
     countryOpen = false;
     panel.hidden = true;
     countryButton?.setAttribute("aria-expanded", "false");
-    countryButton?.focus();
+    if (focus) countryButton?.focus();
   };
 
   countryButton.addEventListener("click", () => {
@@ -284,11 +313,6 @@ function buildCountryCombo(): HTMLElement {
       closeCountryPanel();
     }
   });
-  document.addEventListener("click", (event) => {
-    if (!countryOpen) return;
-    if (event.target instanceof Node && wrap.contains(event.target)) return;
-    closeCountryPanel();
-  });
   wrap.append(countryButton, panel);
   return wrap;
 }
@@ -317,16 +341,234 @@ function chooseCountry(code: string) {
   if (start) start.disabled = false;
 }
 
+function buildPreferredPicker(): HTMLElement {
+  const field = el("div", "field");
+  const label = el("label", "field-label");
+  label.htmlFor = "preferred-search";
+  label.textContent = "Chat with";
+  const intro = el("p", "hint field-hint");
+  intro.id = "preferred-intro";
+  intro.textContent = "Who you'd like to chat with. Anywhere is the default.";
+
+  const wrap = el("div", "pref");
+  preferredWrap = wrap;
+  const chips = el("div", "chips");
+  chips.dataset.testid = "preferred-chips";
+
+  const row = el("div", "pref-row");
+  const search = document.createElement("input");
+  search.className = "search-input";
+  search.id = "preferred-search";
+  search.type = "search";
+  search.placeholder = "Add a country";
+  search.setAttribute("aria-label", "Add a country to chat with");
+  search.setAttribute("aria-describedby", "preferred-intro");
+  search.setAttribute("aria-controls", "preferred-list");
+  search.setAttribute("aria-expanded", "false");
+  search.autocomplete = "off";
+  search.dataset.testid = "preferred-search";
+
+  const clearBtn = button("Anywhere", "btn ghost pref-clear");
+  clearBtn.dataset.testid = "preferred-clear";
+
+  const panel = el("div", "country-panel");
+  panel.hidden = true;
+  const list = el("ul", "country-list");
+  list.id = "preferred-list";
+  list.setAttribute("role", "listbox");
+  list.setAttribute("aria-multiselectable", "true");
+  list.setAttribute("aria-label", "Countries you want to chat with");
+  panel.append(list);
+
+  let highlight = 0;
+
+  const paint = () => {
+    chips.replaceChildren();
+    const anywhere = preferred.length === 0;
+    clearBtn.textContent = anywhere ? "Anywhere" : "Clear";
+    clearBtn.setAttribute("aria-pressed", anywhere ? "true" : "false");
+    clearBtn.setAttribute(
+      "aria-label",
+      anywhere ? "Chat with anywhere" : "Clear selected countries and chat with anywhere",
+    );
+    if (anywhere) {
+      const chip = el("span", "chip anywhere");
+      chip.dataset.testid = "preferred-anywhere-chip";
+      const flag = el("span", "flag");
+      flag.textContent = "🌐";
+      flag.setAttribute("aria-hidden", "true");
+      const text = el("span", "");
+      text.textContent = "Anywhere · all countries";
+      chip.append(flag, text);
+      chips.append(chip);
+      return;
+    }
+    for (const code of preferred) {
+      const chip = el("span", "chip");
+      chip.dataset.testid = "preferred-chip";
+      chip.dataset.code = code;
+      const flag = el("span", "flag");
+      flag.textContent = flagEmoji(code);
+      flag.setAttribute("aria-hidden", "true");
+      const text = el("span", "");
+      text.textContent = countryName(code);
+      const remove = button("×", "chip-remove");
+      remove.dataset.testid = "preferred-remove";
+      remove.setAttribute("aria-label", `Remove ${countryName(code)}`);
+      remove.addEventListener("click", () => {
+        preferred = preferred.filter((item) => item !== code);
+        savePreferred(preferred);
+        paint();
+        if (preferredOpen) renderList();
+      });
+      chip.append(flag, text, remove);
+      chips.append(chip);
+    }
+  };
+
+  const renderList = () => {
+    list.replaceChildren();
+    const query = search.value;
+    const options: { code: string; name: string }[] = [];
+    for (const country of COUNTRIES) {
+      if (countryMatches(country, query)) options.push(country);
+    }
+    const rows: HTMLButtonElement[] = [];
+    if (!query.trim()) {
+      const choice = button("Anywhere — all countries", "country-option");
+      choice.dataset.testid = "preferred-anywhere-option";
+      choice.setAttribute("role", "option");
+      choice.setAttribute("aria-selected", preferred.length === 0 ? "true" : "false");
+      choice.addEventListener("click", () => {
+        preferred = [];
+        savePreferred(preferred);
+        paint();
+        renderList();
+        search.focus();
+      });
+      rows.push(choice);
+    }
+    if (options.length === 0 && query.trim()) {
+      const empty = el("li", "quiet");
+      empty.textContent = "No matches";
+      list.append(empty);
+      return;
+    }
+    for (const option of options) {
+      const choice = button("", "country-option");
+      choice.setAttribute("role", "option");
+      choice.dataset.code = option.code;
+      choice.dataset.testid = "preferred-option";
+      const chosen = preferred.includes(option.code);
+      choice.setAttribute("aria-selected", chosen ? "true" : "false");
+      const flag = el("span", "flag");
+      flag.textContent = flagEmoji(option.code);
+      flag.setAttribute("aria-hidden", "true");
+      const name = el("span", "");
+      name.textContent = option.name;
+      choice.append(flag, name);
+      if (chosen) {
+        const mark = el("span", "check");
+        mark.textContent = "✓";
+        mark.setAttribute("aria-hidden", "true");
+        choice.append(mark);
+      }
+      choice.addEventListener("click", () => {
+        preferred = chosen ? preferred.filter((code) => code !== option.code) : [...preferred, option.code];
+        savePreferred(preferred);
+        paint();
+        renderList();
+        search.focus();
+      });
+      rows.push(choice);
+    }
+    highlight = Math.min(highlight, Math.max(0, rows.length - 1));
+    rows.forEach((choice, index) => {
+      choice.classList.toggle("is-active", index === highlight);
+      const item = document.createElement("li");
+      item.append(choice);
+      list.append(item);
+    });
+  };
+
+  const openPanel = () => {
+    closeCountryPanel(false);
+    preferredOpen = true;
+    panel.hidden = false;
+    search.setAttribute("aria-expanded", "true");
+    renderList();
+  };
+
+  closePreferredPanel = () => {
+    preferredOpen = false;
+    panel.hidden = true;
+    search.setAttribute("aria-expanded", "false");
+    search.value = "";
+  };
+
+  clearBtn.addEventListener("click", () => {
+    preferred = [];
+    savePreferred(preferred);
+    paint();
+    closePreferredPanel();
+  });
+  search.addEventListener("focus", () => {
+    highlight = 0;
+    openPanel();
+  });
+  search.addEventListener("input", () => {
+    highlight = 0;
+    openPanel();
+  });
+  search.addEventListener("keydown", (event) => {
+    if (event.key === "ArrowDown" || event.key === "ArrowUp" || event.key === "Enter") {
+      if (!preferredOpen) openPanel();
+    }
+    const optionButtons = Array.from(list.querySelectorAll<HTMLButtonElement>(".country-option"));
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      highlight = Math.min(optionButtons.length - 1, highlight + 1);
+      renderList();
+    } else if (event.key === "ArrowUp") {
+      event.preventDefault();
+      highlight = Math.max(0, highlight - 1);
+      renderList();
+    } else if (event.key === "Enter") {
+      event.preventDefault();
+      optionButtons[highlight]?.click();
+    } else if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      closePreferredPanel();
+    } else if (event.key === "Backspace" && search.value === "" && preferred.length > 0) {
+      preferred = preferred.slice(0, -1);
+      savePreferred(preferred);
+      paint();
+      if (preferredOpen) renderList();
+    }
+  });
+
+  row.append(search, clearBtn);
+  wrap.append(chips, row, panel);
+  const hint = el("p", "hint");
+  hint.textContent = "Anywhere matches every country and keeps the largest pool. Add one or more countries to narrow it. You match only when you each accept the other's country.";
+  field.append(label, intro, wrap, hint);
+  paint();
+  return field;
+}
 
 function begin(country: string) {
   storageSet(COUNTRY_KEY, country);
+  savePreferred(preferred);
+  closeCountryPanel();
+  closePreferredPanel();
   phase = "searching";
   lines = [];
   reportSent = false;
   canReport = false;
   ensureChat();
   updateChrome();
-  send({ type: "join", country });
+  send({ type: "join", country, preferredCountries: preferred });
 }
 
 function ensureChat() {
@@ -347,7 +589,7 @@ function buildChat(): ChatUi {
   const status = el("p", "status");
   status.dataset.testid = "status";
   status.setAttribute("aria-live", "polite");
-  const changeBtn = button("Change country", "linkish");
+  const changeBtn = button("Change countries", "linkish");
   changeBtn.dataset.testid = "change-country";
   changeBtn.addEventListener("click", () => {
     send({ type: "leave" });
@@ -815,7 +1057,16 @@ window.addEventListener("keydown", (event) => {
     closeReport();
     return;
   }
-  if (countryOpen) return;
+  if (preferredOpen) {
+    event.preventDefault();
+    closePreferredPanel();
+    return;
+  }
+  if (countryOpen) {
+    event.preventDefault();
+    closeCountryPanel();
+    return;
+  }
   if (phase !== "chat") return;
   event.preventDefault();
   if (!skipArmed) armSkip();

@@ -2,7 +2,7 @@
   "name": "afar",
   "version": "1.0.0",
   "private": true,
-  "description": "Text chat with a stranger who picked the same country.",
+  "description": "Text chat with a stranger. Your country is shown to them; chat with anywhere or the countries you pick.",
   "type": "module",
   "engines": {
     "node": ">=22"

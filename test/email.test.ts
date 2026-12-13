@@ -72,7 +72,7 @@ test("Resend is used when configured and a failure does not throw", async () => 
   assert.equal(calls[0]?.url, "https://api.resend.com/emails");
   assert.equal(calls[0]?.auth, "Bearer re_test_key");
   assert.match(calls[0]?.body.subject ?? "", /Harassment/);
-  assert.match(calls[0]?.body.text ?? "", /203\.0\.113\.20/);
+  assert.match(calls[0]?.body.text ?? "", /Offender IP: 203\.0\.113\.20/);
   assert.deepEqual(calls[0]?.body.to, ["owner@example.com"]);
 
   const okMailer = createMailer({
@@ -149,7 +149,8 @@ test("SMTP delivers the report when Resend is not configured", async () => {
     const result = await mailer.send(sample());
     assert.deepEqual(result, { sent: true });
     assert.equal(received.length, 1);
-    assert.match(received[0] ?? "", /Reported IP: 203\.0\.113\.20/);
+    assert.match(received[0] ?? "", /Offender IP: 203\.0\.113\.20/);
+    assert.match(received[0] ?? "", /Offender IP hash: reported-hash/);
     assert.match(received[0] ?? "", /Reporter: hello/);
     assert.match(received[0] ?? "", /Stranger: go away/);
     assert.match(emailText(sample()), /kept interrupting/);

@@ -61,7 +61,7 @@ export type ServerMessage =
   | { type: "banned"; text: string };
 
 export type ClientMessage =
-  | { type: "join"; country: string }
+  | { type: "join"; country: string; preferredCountries?: string[] }
   | { type: "message"; text: string }
   | { type: "typing"; active: boolean }
   | { type: "skip" }

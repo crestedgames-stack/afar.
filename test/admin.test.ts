@@ -3,6 +3,7 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { emailText } from "../src/email.ts";
 import { renderAdmin } from "../src/html.ts";
 import type { ReportRecord } from "../src/protocol.ts";
 import { Store } from "../src/store.ts";
@@ -36,6 +37,26 @@ test("admin HTML escapes transcript text", () => {
   assert.match(html, /&lt;img src=x onerror=alert\(1\)&gt;/);
   assert.doesNotMatch(html, /<script>alert/);
   assert.doesNotMatch(html, /<img src=x/);
+});
+
+test("admin labels the offender IP on the report and the active ban", () => {
+  const html = renderAdmin({
+    reports: [report({ reportedIp: "198.51.100.77<img>", reportedIpHash: "f".repeat(64) })],
+    bans: [{
+      ip: "198.51.100.77<img>",
+      ipHash: "f".repeat(64),
+      until: "2026-12-14T05:04:00.000Z",
+      createdAt: "2026-12-13T05:04:00.000Z",
+      reportId: "22222222-2222-4222-8222-222222222222",
+    }],
+    notice: null,
+  });
+  assert.equal((html.match(/Offender IP:/g) ?? []).length, 2);
+  assert.match(html, /Offender IP: <code>198\.51\.100\.77&lt;img&gt;<\/code>/);
+  assert.match(html, new RegExp(`IP hash: <code>${"f".repeat(64)}</code>`));
+  assert.match(html, /Lift ban for 198\.51\.100\.77&lt;img&gt;/);
+  assert.match(html, /name="ip" value="198\.51\.100\.77&lt;img&gt;"/);
+  assert.doesNotMatch(html, /<img>/);
 });
 
 test("the client inserts chat text as text, not HTML", async () => {
@@ -297,6 +318,108 @@ test("login attempts are limited", async () => {
     });
     assert.equal(limited.status, 429);
   } finally {
+    await server.close();
+  }
+});
+
+test("reports, emails, and active bans show the offender IP from X-Forwarded-For", async () => {
+  const mailed: ReportRecord[] = [];
+  const server = await startTestServer({
+    password: "test-admin-password",
+    trustProxy: true,
+    mailer: {
+      async send(report) {
+        mailed.push(report);
+        return { sent: true };
+      },
+    },
+  });
+  const sockets: Sock[] = [];
+  try {
+    const form = await fetch(`${server.url}/admin/login`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: "password=test-admin-password",
+      redirect: "manual",
+    });
+    const cookie = cookieHeader(form);
+    const offender = new Sock(server.wsUrl, { "x-forwarded-for": "198.51.100.77, 10.0.0.8" });
+    const reporter = new Sock(server.wsUrl);
+    sockets.push(offender, reporter);
+    await offender.opened();
+    await reporter.opened();
+    offender.send({ type: "join", country: "US", preferredCountries: [] });
+    reporter.send({ type: "join", country: "CA", preferredCountries: ["US"] });
+    await offender.next((message) => message.type === "status" && message.state === "connected");
+    await reporter.next((message) => message.type === "status" && message.state === "connected");
+    reporter.send({ type: "report", reason: "spam", note: "check the ip" });
+    await reporter.next((message) => message.type === "report_received");
+
+    assert.equal(mailed.length, 1);
+    assert.equal(mailed[0]?.reportedIp, "198.51.100.77");
+    assert.match(emailText(mailed[0]!), /Offender IP: 198\.51\.100\.77/);
+    assert.match(emailText(mailed[0]!), /Offender IP hash:/);
+
+    const listed = await fetch(`${server.url}/admin/api/reports`, { headers: { cookie } });
+    assert.equal(listed.status, 200);
+    const payload = await listed.json() as { reports: ReportRecord[]; bans: { ip: string; ipHash: string }[] };
+    assert.equal(payload.reports[0]?.reportedIp, "198.51.100.77");
+    assert.notEqual(payload.reports[0]?.reportedIp, "127.0.0.1");
+    const reportId = payload.reports[0]?.id;
+    assert.ok(reportId);
+
+    const page = await fetch(`${server.url}/admin`, { headers: { cookie } });
+    const html = await page.text();
+    assert.match(html, /Offender IP: <code>198\.51\.100\.77<\/code>/);
+    assert.match(html, new RegExp(payload.reports[0]?.reportedIpHash ?? "missing-hash"));
+
+    const banned = await fetch(`${server.url}/admin/api/reports/${reportId}/ban`, {
+      method: "POST",
+      headers: { cookie },
+    });
+    assert.equal(banned.status, 200);
+    const banBody = await banned.json() as { ban: { ip: string; ipHash: string } };
+    assert.equal(banBody.ban.ip, "198.51.100.77");
+    assert.equal(banBody.ban.ipHash, payload.reports[0]?.reportedIpHash);
+    await offender.untilClosed();
+
+    const bannedPage = await fetch(`${server.url}/admin`, { headers: { cookie } });
+    const bannedHtml = await bannedPage.text();
+    assert.equal((bannedHtml.match(/Offender IP:/g) ?? []).length, 2);
+    assert.match(bannedHtml, /Lift ban for 198\.51\.100\.77/);
+    assert.match(bannedHtml, /IP hash: <code>[0-9a-f]{64}<\/code>/);
+
+    const blocked = new Sock(server.wsUrl, { "x-forwarded-for": "198.51.100.77" });
+    const stillLocal = new Sock(server.wsUrl);
+    sockets.push(blocked, stillLocal);
+    const refusal = await blocked.next((message) => message.type === "banned" || message.type === "online");
+    assert.equal(refusal.type, "banned");
+    await blocked.untilClosed();
+    const localOnline = await stillLocal.next((message) => message.type === "online" || message.type === "banned");
+    assert.equal(localOnline.type, "online");
+
+    const lifted = await fetch(`${server.url}/admin/bans/lift`, {
+      method: "POST",
+      headers: { cookie, "content-type": "application/x-www-form-urlencoded" },
+      body: "ip=198.51.100.77",
+      redirect: "manual",
+    });
+    assert.equal(lifted.status, 303);
+    const afterLift = await fetch(`${server.url}/admin/api/reports`, { headers: { cookie } });
+    const cleared = await afterLift.json() as { bans: unknown[] };
+    assert.equal(cleared.bans.length, 0);
+
+    const allowed = new Sock(server.wsUrl, { "x-forwarded-for": "198.51.100.77, 10.0.0.8" });
+    sockets.push(allowed);
+    const online = await allowed.next((message) => message.type === "online" || message.type === "banned");
+    assert.equal(online.type, "online");
+    const health = await fetch(`${server.url}/health`);
+    const healthBody = await health.json() as { ok: boolean };
+    assert.equal(healthBody.ok, true);
+  } finally {
+    for (const socket of sockets) {
+      if (socket.ws.readyState === socket.ws.OPEN) socket.close();
+    }
     await server.close();
   }
 });

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { setTimeout as delay } from "node:timers/promises";
 import { test } from "node:test";
+import { normalizeCountryCodes } from "../src/countries.ts";
 import { Matchmaker } from "../src/matchmaker.ts";
 import type { ReportInput, ServerMessage } from "../src/protocol.ts";
 
@@ -304,5 +305,162 @@ test("joining twice does not create a second queue entry", () => {
   assert.equal(mm.waitingCount(), 1);
   mm.leave("a");
   assert.equal(mm.waitingCount(), 0);
+  mm.close();
+});
+
+test("normalizeCountryCodes keeps valid codes and drops invalid duplicates", () => {
+  assert.deepEqual(normalizeCountryCodes(undefined), []);
+  assert.deepEqual(normalizeCountryCodes("CA"), []);
+  assert.deepEqual(
+    normalizeCountryCodes(["CA", "ca", "UK", "CA", "JP", "NOPE", 4, null, "GB"]),
+    ["CA", "JP", "GB"],
+  );
+});
+
+test("an empty preference matches any country", () => {
+  const { mm, logs, add } = harness();
+  add("a");
+  add("b");
+  mm.join("a", "JP", []);
+  mm.join("b", "BR");
+  assert.equal(mm.inChat("a"), true);
+  assert.equal(mm.inChat("b"), true);
+  const seenByJapan = logs.get("a")?.find((message) => message.type === "status" && message.state === "connected");
+  const seenByBrazil = logs.get("b")?.find((message) => message.type === "status" && message.state === "connected");
+  assert.ok(seenByJapan && seenByJapan.type === "status" && seenByJapan.country === "BR");
+  assert.ok(seenByBrazil && seenByBrazil.type === "status" && seenByBrazil.country === "JP");
+  assert.ok(systems(logs.get("a")).includes("Connected with a stranger · Brazil"));
+  mm.close();
+});
+
+test("a multi-country preference matches any selected country", () => {
+  const canada = harness();
+  canada.add("a");
+  canada.add("b");
+  canada.mm.join("a", "US", ["CA", "GB"]);
+  canada.mm.join("b", "CA", []);
+  assert.equal(canada.mm.inChat("a"), true);
+  assert.equal(canada.mm.inChat("b"), true);
+  canada.mm.close();
+
+  const britain = harness();
+  britain.add("a");
+  britain.add("b");
+  britain.add("c");
+  britain.mm.join("a", "US", ["CA", "GB"]);
+  britain.mm.join("b", "FR", []);
+  assert.equal(britain.mm.inChat("a"), false);
+  assert.equal(britain.mm.isSearching("b"), true);
+  britain.mm.join("c", "GB", ["US"]);
+  assert.equal(britain.mm.inChat("a"), true);
+  assert.equal(britain.mm.inChat("c"), true);
+  assert.equal(britain.mm.isSearching("b"), true);
+  const seen = britain.logs.get("a")?.find((message) => message.type === "status" && message.state === "connected");
+  assert.ok(seen && seen.type === "status" && seen.country === "GB" && seen.countryName === "United Kingdom");
+  britain.mm.close();
+});
+
+test("mutual compatibility skips someone who does not accept you, then matches the first person who does", () => {
+  const { mm, logs, add } = harness();
+  add("a");
+  add("b");
+  add("c");
+  mm.join("a", "US", ["CA", "UK"]);
+  mm.join("b", "CA", ["JP"]);
+  assert.equal(mm.inChat("a"), false);
+  assert.equal(mm.inChat("b"), false);
+  assert.equal(mm.isSearching("a"), true);
+  assert.equal(mm.isSearching("b"), true);
+  assert.equal(mm.waitingCount(), 2);
+  mm.join("c", "CA", ["US", "AU"]);
+  assert.equal(mm.inChat("a"), true);
+  assert.equal(mm.inChat("c"), true);
+  assert.equal(mm.isSearching("b"), true);
+  assert.equal(mm.waitingCount(), 1);
+  const seenByUs = logs.get("a")?.find((message) => message.type === "status" && message.state === "connected");
+  const seenByCanada = logs.get("c")?.find((message) => message.type === "status" && message.state === "connected");
+  assert.ok(seenByUs && seenByUs.type === "status" && seenByUs.country === "CA" && seenByUs.countryName === "Canada");
+  assert.ok(seenByCanada && seenByCanada.type === "status" && seenByCanada.country === "US" && seenByCanada.countryName === "United States");
+  mm.close();
+});
+
+test("the first compatible waiter wins and earlier incompatible waiters stay in line", () => {
+  const { mm, add } = harness();
+  add("a");
+  add("b");
+  add("c");
+  mm.join("a", "FR", []);
+  mm.join("b", "CA", ["US"]);
+  mm.join("c", "US", ["CA", "GB"]);
+  assert.equal(mm.isSearching("a"), true);
+  assert.equal(mm.inChat("b"), true);
+  assert.equal(mm.inChat("c"), true);
+  assert.equal(mm.waitingCount(), 1);
+  mm.close();
+});
+
+test("invalid and duplicate preferred countries are ignored", () => {
+  const { mm, logs, add } = harness();
+  add("a");
+  add("b");
+  add("c");
+  mm.join("a", "US", ["CA", "CA", "UK", "nope", "JP", "JP", 4, null, "CA"]);
+  mm.join("b", "DE", ["US"]);
+  assert.equal(mm.inChat("a"), false);
+  assert.equal(mm.isSearching("b"), true);
+  assert.equal(logs.get("a")?.some((message) => message.type === "error"), false);
+  mm.join("c", "JP", ["US", "US", "ZZ"]);
+  assert.equal(mm.inChat("a"), true);
+  assert.equal(mm.inChat("c"), true);
+  assert.equal(mm.isSearching("b"), true);
+  mm.close();
+});
+
+test("a preference list of only invalid codes is treated as anywhere", () => {
+  const { mm, add } = harness();
+  add("a");
+  add("b");
+  mm.join("a", "US", ["UK", "NOPE", "UK"]);
+  mm.join("b", "FR", []);
+  assert.equal(mm.inChat("a"), true);
+  assert.equal(mm.inChat("b"), true);
+  mm.close();
+});
+
+test("repeating the same preference does not enqueue twice, and changing it can match", () => {
+  const { mm, logs, add } = harness();
+  add("a");
+  add("b");
+  mm.join("b", "CA", []);
+  mm.join("a", "US", ["JP"]);
+  assert.equal(mm.inChat("a"), false);
+  const mark = logs.get("a")?.length ?? 0;
+  mm.join("a", "US", ["JP", "JP"]);
+  assert.equal(logs.get("a")?.length, mark);
+  assert.equal(mm.waitingCount(), 2);
+  mm.join("a", "US", ["CA"]);
+  assert.equal(mm.inChat("a"), true);
+  assert.equal(mm.inChat("b"), true);
+  mm.close();
+});
+
+test("skip keeps the country preference for the next search", () => {
+  const { mm, add } = harness();
+  add("a");
+  add("b");
+  add("c");
+  add("d");
+  mm.join("a", "US", ["CA"]);
+  mm.join("b", "CA", ["US"]);
+  assert.equal(mm.inChat("a"), true);
+  mm.skip("a");
+  assert.equal(mm.isSearching("a"), true);
+  mm.join("c", "FR", []);
+  assert.equal(mm.inChat("a"), false);
+  assert.equal(mm.isSearching("c"), true);
+  mm.join("d", "CA", ["US"]);
+  assert.equal(mm.inChat("a"), true);
+  assert.equal(mm.inChat("d"), true);
+  assert.equal(mm.isSearching("c"), true);
   mm.close();
 });

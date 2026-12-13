@@ -492,8 +492,16 @@ export async function createApp(options: CreateAppOptions): Promise<RunningApp> 
         return;
       }
       if (!parsed || typeof parsed !== "object") return;
-      const message = parsed as { type?: unknown; country?: unknown; text?: unknown; active?: unknown; reason?: unknown; note?: unknown };
-      if (message.type === "join") matchmaker.join(id, message.country);
+      const message = parsed as {
+        type?: unknown;
+        country?: unknown;
+        preferredCountries?: unknown;
+        text?: unknown;
+        active?: unknown;
+        reason?: unknown;
+        note?: unknown;
+      };
+      if (message.type === "join") matchmaker.join(id, message.country, message.preferredCountries);
       else if (message.type === "message") matchmaker.message(id, message.text);
       else if (message.type === "typing") matchmaker.typing(id, message.active === true);
       else if (message.type === "skip") matchmaker.skip(id);
