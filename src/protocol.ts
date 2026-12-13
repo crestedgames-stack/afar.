@@ -6,6 +6,7 @@ export const TYPING_IDLE_MS = 3_000;
 export const REPORTS_PER_HOUR = 8;
 export const BAN_MS = 24 * 60 * 60 * 1000;
 export const TRANSCRIPT_MAX = 200;
+export const QUESTION_COOLDOWN_MS = 3_000;
 
 export const REPORT_REASONS = [
   { id: "spam", label: "Spam" },
@@ -16,10 +17,21 @@ export const REPORT_REASONS = [
 
 export type ReportReason = (typeof REPORT_REASONS)[number]["id"];
 
+export type IcebreakerLabel = "Icebreaker" | "New question";
+
 export interface TranscriptLine {
-  from: "reporter" | "stranger";
+  from: "reporter" | "stranger" | "icebreaker";
   text: string;
   at: string;
+  translatedText?: string;
+  sourceLanguage?: string;
+  targetLanguage?: string;
+}
+
+export function transcriptSpeaker(from: string): string {
+  if (from === "reporter") return "Reporter";
+  if (from === "icebreaker") return "Icebreaker";
+  return "Stranger";
 }
 
 export interface ReportInput {
@@ -52,22 +64,27 @@ export type ServerMessage =
       state: "idle" | "searching" | "connected" | "ended";
       country?: string;
       countryName?: string;
+      language?: string;
+      languageName?: string;
       endReason?: EndReason;
     }
-  | { type: "chat"; text: string }
+  | { type: "chat"; text: string; originalText?: string; translatedText?: string; sourceLanguage?: string }
+  | { type: "icebreaker"; text: string; label: IcebreakerLabel; translatedText?: string; sourceLanguage?: string }
   | { type: "typing"; active: boolean }
   | { type: "report_received" }
   | { type: "error"; code: string; text: string }
   | { type: "banned"; text: string };
 
 export type ClientMessage =
-  | { type: "join"; country: string; preferredCountries?: string[] }
+  | { type: "join"; country: string; preferredCountries?: string[]; language?: string; autoTranslate?: boolean }
   | { type: "message"; text: string }
   | { type: "typing"; active: boolean }
   | { type: "skip" }
   | { type: "next" }
   | { type: "leave" }
-  | { type: "report"; reason?: string; note?: string };
+  | { type: "report"; reason?: string; note?: string }
+  | { type: "next_question" }
+  | { type: "auto_translate"; enabled: boolean };
 
 export function isReportReason(value: unknown): value is ReportReason {
   return REPORT_REASONS.some((reason) => reason.id === value);

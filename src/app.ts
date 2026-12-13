@@ -9,6 +9,7 @@ import { Matchmaker } from "./matchmaker.ts";
 import { clientIp } from "./net.ts";
 import type { ServerMessage } from "./protocol.ts";
 import { Store } from "./store.ts";
+import { createTranslator, type Translator } from "./translate.ts";
 
 export interface CreateAppOptions {
   dataDir: string;
@@ -18,6 +19,7 @@ export interface CreateAppOptions {
   env?: EmailEnv;
   mailer?: Mailer;
   now?: () => number;
+  translator?: Translator;
 }
 
 export interface RunningApp {
@@ -142,9 +144,14 @@ export async function createApp(options: CreateAppOptions): Promise<RunningApp> 
   const loginFails = new Map<string, { count: number; resetAt: number }>();
   const sockets = new Map<string, WebSocket>();
 
+  const translator = options.translator ?? createTranslator({
+    deeplApiKey: options.env?.DEEPL_API_KEY,
+    myMemoryEmail: options.env?.MYMEMORY_EMAIL,
+  });
   const matchmaker = new Matchmaker({
     now,
     isBanned: (ip) => store.isBanned(ip, now()),
+    translate: (text, from, to) => translator.translate(text, from, to),
     onReport: async (input) => {
       const saved = await store.addReport(input, new Date(now()));
       void mailer.send(saved).then((result) => {
@@ -500,13 +507,19 @@ export async function createApp(options: CreateAppOptions): Promise<RunningApp> 
         active?: unknown;
         reason?: unknown;
         note?: unknown;
+        language?: unknown;
+        autoTranslate?: unknown;
+        enabled?: unknown;
       };
-      if (message.type === "join") matchmaker.join(id, message.country, message.preferredCountries);
-      else if (message.type === "message") matchmaker.message(id, message.text);
+      if (message.type === "join") {
+        matchmaker.join(id, message.country, message.preferredCountries, message.language, message.autoTranslate);
+      } else if (message.type === "message") matchmaker.message(id, message.text);
       else if (message.type === "typing") matchmaker.typing(id, message.active === true);
       else if (message.type === "skip") matchmaker.skip(id);
       else if (message.type === "next") matchmaker.next(id);
       else if (message.type === "leave") matchmaker.leave(id);
+      else if (message.type === "next_question") matchmaker.nextQuestion(id);
+      else if (message.type === "auto_translate") matchmaker.setAutoTranslate(id, message.enabled === true);
       else if (message.type === "report") {
         void matchmaker.report(id, message.reason, message.note).catch(() => {
           console.error("report failed");

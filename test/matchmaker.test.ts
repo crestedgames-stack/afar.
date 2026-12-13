@@ -3,6 +3,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { test } from "node:test";
 import { normalizeCountryCodes } from "../src/countries.ts";
 import { Matchmaker } from "../src/matchmaker.ts";
+import { QUESTIONS } from "../src/questions.ts";
 import type { ReportInput, ServerMessage } from "../src/protocol.ts";
 
 function harness(options?: {
@@ -11,6 +12,9 @@ function harness(options?: {
   isBanned?: (ip: string) => boolean;
   onReport?: (report: ReportInput) => Promise<void>;
   reportsPerIpPerHour?: number;
+  random?: () => number;
+  questionCooldownMs?: number;
+  translate?: (text: string, from: string, to: string) => Promise<{ text: string; translated: boolean }>;
 }) {
   const logs = new Map<string, ServerMessage[]>();
   const mm = new Matchmaker({
@@ -19,6 +23,9 @@ function harness(options?: {
     isBanned: options?.isBanned,
     onReport: options?.onReport ?? (async () => {}),
     reportsPerIpPerHour: options?.reportsPerIpPerHour,
+    random: options?.random,
+    questionCooldownMs: options?.questionCooldownMs,
+    translate: options?.translate,
   });
   function add(id: string, ip = `203.0.113.${id.length + 10}`) {
     logs.set(id, []);
@@ -226,7 +233,10 @@ test("a report saves the peer IP and transcript, then ends the chat", async () =
   assert.equal(report.reportedIp, "203.0.113.20");
   assert.equal(report.reportedIpHash, "hash:203.0.113.20");
   assert.equal(report.reporterIpHash, "hash:203.0.113.10");
-  assert.deepEqual(report.transcript.map((line) => `${line.from}:${line.text}`), [
+  assert.equal(report.transcript[0]?.from, "icebreaker");
+  assert.ok(QUESTIONS.includes(report.transcript[0]?.text ?? ""));
+  assert.equal(report.transcript[0]?.translatedText, undefined);
+  assert.deepEqual(report.transcript.slice(1).map((line) => `${line.from}:${line.text}`), [
     "reporter:hello <b>there</b>",
     "stranger:hi",
   ]);
@@ -462,5 +472,132 @@ test("skip keeps the country preference for the next search", () => {
   assert.equal(mm.inChat("a"), true);
   assert.equal(mm.inChat("d"), true);
   assert.equal(mm.isSearching("c"), true);
+  mm.close();
+});
+
+function iceTexts(log: ServerMessage[] | undefined): string[] {
+  return (log ?? []).flatMap((message) => message.type === "icebreaker" ? [message.text] : []);
+}
+
+test("both peers get the same opening icebreaker and later questions stay in sync", () => {
+  const { mm, logs, add } = harness({ random: () => 0, questionCooldownMs: 0 });
+  add("a");
+  add("b");
+  mm.nextQuestion("a");
+  assert.deepEqual(iceTexts(logs.get("a")), []);
+  mm.join("a", "JP");
+  mm.join("b", "CA");
+  assert.deepEqual(iceTexts(logs.get("a")), [QUESTIONS[0]]);
+  assert.deepEqual(iceTexts(logs.get("b")), [QUESTIONS[0]]);
+  const label = logs.get("a")?.find((message) => message.type === "icebreaker");
+  assert.ok(label && label.type === "icebreaker" && label.label === "Icebreaker");
+  for (let i = 0; i < QUESTIONS.length - 1; i += 1) mm.nextQuestion(i % 2 === 0 ? "a" : "b");
+  const all = iceTexts(logs.get("a"));
+  assert.equal(all.length, QUESTIONS.length);
+  assert.equal(new Set(all).size, QUESTIONS.length);
+  assert.deepEqual(all, iceTexts(logs.get("b")));
+  const previous = all.at(-1);
+  mm.nextQuestion("b");
+  const cycled = iceTexts(logs.get("a")).at(-1);
+  assert.notEqual(cycled, previous);
+  assert.equal(cycled, iceTexts(logs.get("b")).at(-1));
+  const fresh = logs.get("b")?.filter((message) => message.type === "icebreaker").at(-1);
+  assert.ok(fresh && fresh.type === "icebreaker" && fresh.label === "New question");
+  mm.close();
+});
+
+test("next_question is ignored during the room cooldown", () => {
+  let now = 5_000;
+  const { mm, logs, add } = harness({ now: () => now, random: () => 0, questionCooldownMs: 3_000 });
+  add("a");
+  add("b");
+  mm.join("a", "FR");
+  mm.join("b", "DE");
+  assert.equal(iceTexts(logs.get("a")).length, 1);
+  mm.nextQuestion("a");
+  mm.nextQuestion("b");
+  assert.equal(iceTexts(logs.get("a")).length, 1);
+  assert.equal(iceTexts(logs.get("b")).length, 1);
+  now += 3_000;
+  mm.nextQuestion("b");
+  assert.equal(iceTexts(logs.get("a")).length, 2);
+  assert.notEqual(iceTexts(logs.get("a"))[0], iceTexts(logs.get("a"))[1]);
+  assert.deepEqual(iceTexts(logs.get("a")), iceTexts(logs.get("b")));
+  now += 1_000;
+  mm.nextQuestion("a");
+  assert.equal(iceTexts(logs.get("a")).length, 2);
+  now += 2_000;
+  mm.nextQuestion("a");
+  assert.equal(iceTexts(logs.get("a")).length, 3);
+  mm.close();
+});
+
+test("translations are delivered to the other language and reports keep both texts", async () => {
+  const calls: string[] = [];
+  const saved: ReportInput[] = [];
+  const { mm, logs, add } = harness({
+    questionCooldownMs: 0,
+    random: () => 0,
+    translate: async (text, from, to) => {
+      calls.push(`${from}:${to}:${text}`);
+      if (text === "boom") throw new Error("translator down");
+      return { text: `${to}:${text}`, translated: true };
+    },
+    onReport: async (report) => {
+      saved.push(report);
+    },
+  });
+  add("a");
+  add("b");
+  mm.join("a", "US", [], "en", true);
+  mm.join("b", "MX", [], "es", true);
+  await mm.idle();
+  const openingA = logs.get("a")?.find((message) => message.type === "icebreaker");
+  const openingB = logs.get("b")?.find((message) => message.type === "icebreaker");
+  assert.ok(openingA && openingA.type === "icebreaker");
+  assert.ok(openingB && openingB.type === "icebreaker");
+  assert.equal(openingA.text, openingB.text);
+  assert.equal(openingA.translatedText, undefined);
+  assert.equal(openingB.translatedText, `es:${QUESTIONS[0]}`);
+  assert.equal(calls.filter((call) => call.startsWith("en:es:")).length, 1);
+
+  mm.message("a", "hello");
+  await mm.idle();
+  const translated = logs.get("b")?.find((message) => message.type === "chat");
+  assert.ok(translated && translated.type === "chat");
+  assert.equal(translated.text, "hello");
+  assert.equal(translated.originalText, "hello");
+  assert.equal(translated.translatedText, "es:hello");
+  assert.equal(translated.sourceLanguage, "en");
+  assert.equal(logs.get("a")?.some((message) => message.type === "error"), false);
+
+  mm.setAutoTranslate("b", false);
+  mm.message("a", "plain");
+  await mm.idle();
+  const plain = logs.get("b")?.filter((message) => message.type === "chat").at(-1);
+  assert.ok(plain && plain.type === "chat" && plain.text === "plain" && plain.translatedText === undefined);
+
+  mm.setAutoTranslate("b", true);
+  mm.message("a", "boom");
+  await mm.idle();
+  const failed = logs.get("b")?.filter((message) => message.type === "chat").at(-1);
+  assert.ok(failed && failed.type === "chat" && failed.text === "boom" && failed.translatedText === undefined);
+  assert.equal(logs.get("a")?.some((message) => message.type === "error"), false);
+  assert.equal(logs.get("b")?.some((message) => message.type === "error"), false);
+
+  mm.message("b", "hola");
+  await mm.idle();
+  const back = logs.get("a")?.find((message) => message.type === "chat");
+  assert.ok(back && back.type === "chat" && back.translatedText === "en:hola");
+
+  await mm.report("a", "spam", "");
+  const report = saved[0];
+  assert.ok(report);
+  assert.equal(report.transcript[0]?.from, "icebreaker");
+  assert.equal(report.transcript[0]?.text, QUESTIONS[0]);
+  assert.equal(report.transcript[0]?.translatedText, undefined);
+  assert.equal(report.transcript.some((line) => line.from === "reporter" && line.text === "hello" && line.translatedText === "es:hello" && line.targetLanguage === "es"), true);
+  assert.equal(report.transcript.some((line) => line.from === "stranger" && line.text === "hola" && line.translatedText === "en:hola"), true);
+  assert.equal(report.transcript.some((line) => line.text === "plain" && line.translatedText), false);
   mm.close();
 });
