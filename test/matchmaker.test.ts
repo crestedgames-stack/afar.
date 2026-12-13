@@ -1,0 +1,308 @@
+import assert from "node:assert/strict";
+import { setTimeout as delay } from "node:timers/promises";
+import { test } from "node:test";
+import { Matchmaker } from "../src/matchmaker.ts";
+import type { ReportInput, ServerMessage } from "../src/protocol.ts";
+
+function harness(options?: {
+  now?: () => number;
+  typingIdleMs?: number;
+  isBanned?: (ip: string) => boolean;
+  onReport?: (report: ReportInput) => Promise<void>;
+  reportsPerIpPerHour?: number;
+}) {
+  const logs = new Map<string, ServerMessage[]>();
+  const mm = new Matchmaker({
+    now: options?.now,
+    typingIdleMs: options?.typingIdleMs,
+    isBanned: options?.isBanned,
+    onReport: options?.onReport ?? (async () => {}),
+    reportsPerIpPerHour: options?.reportsPerIpPerHour,
+  });
+  function add(id: string, ip = `203.0.113.${id.length + 10}`) {
+    logs.set(id, []);
+    return mm.connect({ id, ip, ipHash: `hash:${ip}` }, (message) => {
+      logs.get(id)?.push(message);
+    });
+  }
+  return { mm, logs, add };
+}
+
+function systems(log: ServerMessage[] | undefined): string[] {
+  return (log ?? []).flatMap((message) => message.type === "system" ? [message.text] : []);
+}
+
+function chats(log: ServerMessage[] | undefined): string[] {
+  return (log ?? []).flatMap((message) => message.type === "chat" ? [message.text] : []);
+}
+
+test("matches people from different countries and shows each the other's country", () => {
+  const { mm, logs, add } = harness();
+  add("a");
+  add("b");
+  mm.join("a", "JP");
+  mm.join("b", "CA");
+  assert.equal(mm.inChat("a"), true);
+  assert.equal(mm.inChat("b"), true);
+  assert.equal(mm.waitingCount(), 0);
+  const seenByJapan = logs.get("a")?.find((message) => message.type === "status" && message.state === "connected");
+  const seenByCanada = logs.get("b")?.find((message) => message.type === "status" && message.state === "connected");
+  assert.ok(seenByJapan && seenByJapan.type === "status");
+  assert.ok(seenByCanada && seenByCanada.type === "status");
+  assert.equal(seenByJapan.country, "CA");
+  assert.equal(seenByJapan.countryName, "Canada");
+  assert.equal(seenByCanada.country, "JP");
+  assert.equal(seenByCanada.countryName, "Japan");
+  assert.ok(systems(logs.get("a")).includes("Connected with a stranger · Canada"));
+  assert.ok(systems(logs.get("b")).includes("Connected with a stranger · Japan"));
+  mm.close();
+});
+
+test("a third person waits in the shared queue", () => {
+  const { mm, add } = harness();
+  add("a");
+  add("b");
+  add("c");
+  mm.join("a", "JP");
+  mm.join("b", "CA");
+  mm.join("c", "FR");
+  assert.equal(mm.inChat("a"), true);
+  assert.equal(mm.inChat("b"), true);
+  assert.equal(mm.isSearching("c"), true);
+  assert.equal(mm.waitingCount(), 1);
+  mm.close();
+});
+
+test("Anywhere is not a country and cannot join the queue", () => {
+  const { mm, logs, add } = harness();
+  add("a");
+  mm.join("a", "ANY");
+  assert.equal(mm.isSearching("a"), false);
+  assert.equal(mm.waitingCount(), 0);
+  assert.ok(logs.get("a")?.some((message) => message.type === "error" && message.code === "country"));
+  mm.close();
+});
+
+test("skip requeues the skipper and tells the partner the stranger left", () => {
+  const { mm, logs, add } = harness();
+  add("a");
+  add("b");
+  add("d");
+  mm.join("a", "CA");
+  mm.join("b", "CA");
+  const mark = logs.get("a")?.length ?? 0;
+  mm.skip("a");
+  const after = logs.get("a")?.slice(mark) ?? [];
+  assert.deepEqual(after.map((message) => message.type === "status" ? message.state : message.type === "system" ? message.text : message.type), [
+    "searching",
+    "You disconnected",
+    "Looking for a stranger…",
+  ]);
+  assert.equal(mm.isSearching("a"), true);
+  assert.equal(mm.inChat("b"), false);
+  assert.ok(systems(logs.get("b")).includes("Stranger disconnected"));
+  const ended = [...(logs.get("b") ?? [])].reverse().find((message) => message.type === "status");
+  assert.ok(ended && ended.type === "status" && ended.state === "ended" && ended.endReason === "partner");
+  mm.join("d", "CA");
+  assert.equal(mm.inChat("a"), true);
+  assert.equal(mm.inChat("d"), true);
+  assert.equal(mm.inChat("b"), false);
+  mm.next("b");
+  assert.equal(mm.isSearching("b"), true);
+  assert.equal(mm.inChat("b"), false);
+  mm.close();
+});
+
+test("next finds another stranger after the partner disconnects", () => {
+  const { mm, logs, add } = harness();
+  add("a");
+  add("b");
+  add("c");
+  mm.join("a", "DE");
+  mm.join("b", "DE");
+  mm.disconnect("a");
+  assert.ok(systems(logs.get("b")).includes("Stranger disconnected"));
+  mm.join("c", "DE");
+  assert.equal(mm.inChat("b"), false);
+  assert.equal(mm.isSearching("c"), true);
+  mm.next("b");
+  assert.equal(mm.inChat("b"), true);
+  assert.equal(mm.inChat("c"), true);
+  mm.close();
+});
+
+test("disconnect removes a waiting user from the queue", () => {
+  const { mm, add } = harness();
+  add("a");
+  add("b");
+  mm.join("a", "CA");
+  mm.disconnect("a");
+  mm.join("b", "CA");
+  assert.equal(mm.isSearching("b"), true);
+  assert.equal(mm.inChat("b"), false);
+  mm.close();
+});
+
+test("delivers text only to the partner and enforces length, plain text, and rate limits", () => {
+  let now = 1_000_000;
+  const { mm, logs, add } = harness({ now: () => now });
+  add("a");
+  add("b");
+  mm.join("a", "CA");
+  mm.join("b", "CA");
+  mm.message("a", "hello");
+  assert.deepEqual(chats(logs.get("b")), ["hello"]);
+  assert.equal(logs.get("a")?.some((message) => message.type === "chat"), false);
+  mm.message("a", `hel${"\u0000"}lo`);
+  assert.deepEqual(chats(logs.get("b")), ["hello", "hello"]);
+  mm.message("a", "x".repeat(501));
+  assert.ok(logs.get("a")?.some((message) => message.type === "error" && message.code === "too_long"));
+  assert.equal(chats(logs.get("b")).includes("x".repeat(501)), false);
+  mm.message("a", "x".repeat(500));
+  assert.equal(chats(logs.get("b")).at(-1), "x".repeat(500));
+  for (let i = 0; i < 5; i += 1) mm.message("a", `m${i}`);
+  mm.message("a", "overflow");
+  assert.ok(logs.get("a")?.some((message) => message.type === "error" && message.code === "rate_limit"));
+  assert.equal(chats(logs.get("b")).includes("overflow"), false);
+  assert.equal(chats(logs.get("b")).length, 8);
+  now += 10_001;
+  mm.message("a", "after");
+  assert.equal(chats(logs.get("b")).at(-1), "after");
+  mm.close();
+});
+
+test("typing indicator turns off on stop, on timeout, and on disconnect", async () => {
+  const { mm, logs, add } = harness({ typingIdleMs: 30 });
+  add("a");
+  add("b");
+  mm.join("a", "CA");
+  mm.join("b", "CA");
+  mm.typing("a", true);
+  mm.typing("a", true);
+  const trues = logs.get("b")?.filter((message) => message.type === "typing" && message.active);
+  assert.equal(trues?.length, 1);
+  mm.typing("a", false);
+  const last = logs.get("b")?.at(-1);
+  assert.ok(last && last.type === "typing" && last.active === false);
+  const mark = logs.get("b")?.length ?? 0;
+  mm.typing("a", true);
+  await delay(50);
+  const tail = logs.get("b")?.slice(mark) ?? [];
+  const lastTyping = [...tail].reverse().find((message) => message.type === "typing");
+  assert.ok(lastTyping && lastTyping.type === "typing" && lastTyping.active === false);
+  mm.typing("a", true);
+  mm.disconnect("a");
+  await delay(50);
+  const gone = logs.get("b") ?? [];
+  const idx = gone.findIndex((message) => message.type === "system" && message.text === "Stranger disconnected");
+  assert.equal(gone.slice(idx + 1).some((message) => message.type === "typing"), false);
+  mm.close();
+});
+
+test("a report saves the peer IP and transcript, then ends the chat", async () => {
+  const saved: ReportInput[] = [];
+  const { mm, logs, add } = harness({
+    onReport: async (report) => {
+      saved.push(report);
+    },
+  });
+  add("a", "203.0.113.10");
+  add("b", "203.0.113.20");
+  mm.join("a", "JP");
+  mm.join("b", "CA");
+  mm.message("a", "hello <b>there</b>");
+  mm.message("b", "hi");
+  await mm.report("a", "harassment", "kept interrupting");
+  assert.equal(saved.length, 1);
+  const report = saved[0];
+  assert.ok(report);
+  assert.equal(report.reason, "harassment");
+  assert.equal(report.note, "kept interrupting");
+  assert.equal(report.reporterCountry, "JP");
+  assert.equal(report.reporterCountryName, "Japan");
+  assert.equal(report.reportedCountry, "CA");
+  assert.equal(report.reportedCountryName, "Canada");
+  assert.equal(report.reportedIp, "203.0.113.20");
+  assert.equal(report.reportedIpHash, "hash:203.0.113.20");
+  assert.equal(report.reporterIpHash, "hash:203.0.113.10");
+  assert.deepEqual(report.transcript.map((line) => `${line.from}:${line.text}`), [
+    "reporter:hello <b>there</b>",
+    "stranger:hi",
+  ]);
+  assert.ok(systems(logs.get("a")).includes("Report sent. This chat has ended."));
+  assert.ok(logs.get("a")?.some((message) => message.type === "report_received"));
+  assert.ok(systems(logs.get("b")).includes("Stranger disconnected"));
+  assert.equal(mm.inChat("a"), false);
+  assert.equal(mm.inChat("b"), false);
+  assert.equal(mm.isSearching("a"), false);
+  await mm.report("b", "spam", "");
+  assert.equal(saved.length, 2);
+  assert.equal(saved[1]?.reportedIp, "203.0.113.10");
+  assert.equal(saved[1]?.reporterCountry, "CA");
+  assert.equal(saved[1]?.reportedCountry, "JP");
+  assert.ok(systems(logs.get("b")).includes("Report sent. Thank you."));
+  mm.close();
+});
+
+test("a failed save leaves the chat open so the report can be retried", async () => {
+  let fail = true;
+  const { mm, logs, add } = harness({
+    onReport: async () => {
+      if (fail) throw new Error("disk full");
+    },
+  });
+  add("a", "203.0.113.10");
+  add("b", "203.0.113.20");
+  mm.join("a", "MX");
+  mm.join("b", "MX");
+  await mm.report("a", "other", "note");
+  assert.equal(mm.inChat("a"), true);
+  assert.ok(logs.get("a")?.some((message) => message.type === "error" && message.code === "report_failed"));
+  fail = false;
+  await mm.report("a", "other", "note");
+  assert.equal(mm.inChat("a"), false);
+  assert.ok(logs.get("a")?.some((message) => message.type === "report_received"));
+  mm.close();
+});
+
+test("report submissions are rate limited per IP", async () => {
+  const { mm, logs, add } = harness({ reportsPerIpPerHour: 1 });
+  add("a", "198.51.100.8");
+  add("b", "198.51.100.9");
+  mm.join("a", "BR");
+  mm.join("b", "BR");
+  await mm.report("a", "spam", "");
+  mm.next("a");
+  mm.next("b");
+  assert.equal(mm.inChat("a"), true);
+  await mm.report("a", "spam", "");
+  assert.equal(mm.inChat("a"), true);
+  assert.ok(logs.get("a")?.some((message) => message.type === "error" && message.code === "report_limit"));
+  mm.close();
+});
+
+test("a banned IP is refused before it can wait or match", () => {
+  const { mm, logs, add } = harness({ isBanned: (ip) => ip === "198.51.100.4" });
+  const result = add("a", "198.51.100.4");
+  assert.equal(result.banned, true);
+  assert.ok(logs.get("a")?.some((message) => message.type === "banned"));
+  mm.join("a", "CA");
+  assert.equal(mm.waitingCount(), 0);
+  add("b", "198.51.100.5");
+  mm.join("b", "CA");
+  assert.equal(mm.isSearching("b"), true);
+  mm.close();
+});
+
+test("joining twice does not create a second queue entry", () => {
+  const { mm, logs, add } = harness();
+  add("a");
+  mm.join("a", "not-a-country");
+  assert.ok(logs.get("a")?.some((message) => message.type === "error" && message.code === "country"));
+  mm.join("a", "CA");
+  mm.join("a", "CA");
+  assert.equal(mm.waitingCount(), 1);
+  mm.leave("a");
+  assert.equal(mm.waitingCount(), 0);
+  mm.close();
+});

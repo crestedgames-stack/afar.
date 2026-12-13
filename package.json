@@ -1,0 +1,30 @@
+{
+  "name": "afar",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Text chat with a stranger who picked the same country.",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "start": "node dist/server.js",
+    "dev": "npm run build && node --watch dist/server.js",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.client.json --noEmit",
+    "test": "node --experimental-strip-types --test test/*.test.ts",
+    "e2e": "npm run build && node e2e/flow.mjs"
+  },
+  "dependencies": {
+    "ws": "^8.18.3"
+  },
+  "devDependencies": {
+    "@fontsource/figtree": "^5.2.10",
+    "@fontsource/literata": "^5.2.8",
+    "@types/node": "^22.15.0",
+    "@types/ws": "^8.18.1",
+    "esbuild": "^0.25.5",
+    "playwright": "^1.55.0",
+    "typescript": "^5.9.2"
+  }
+}

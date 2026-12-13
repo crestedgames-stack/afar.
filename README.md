@@ -1,2 +1,145 @@
-# afar.
-afar.
+# Afar
+
+Afar is a small text chat with a stranger from anywhere. Each person picks their own country, and that country is shown to the stranger they match with. There is no camera, no voice, and no account.
+
+The number of people online, when it is shown, is the number of open connections on this server.
+
+## Run it locally
+
+Node.js 22 or newer.
+
+```bash
+npm install
+cp .env.example .env
+npm test
+npm run dev
+```
+
+Open http://localhost:8080. Put a long value in `ADMIN_PASSWORD` before using `/admin`.
+
+`npm run dev` builds the browser bundle and the server, then restarts the server when `dist/server.js` changes. After editing TypeScript, run `npm run build` again.
+
+## How matching works
+
+- Everyone waiting is in one queue, so a person in Japan can match a person in Canada.
+- Each person sees the other's country: "Connected with a stranger · Canada".
+- Skip asks you to confirm (`Sure?`, or Escape twice) so a good conversation is not dropped by accident. The other person sees “Stranger disconnected”, and you start looking again.
+- After a chat ends, Next looks for another stranger with one click.
+- Closing the tab or dropping the network ends the chat and tells the other person.
+
+Messages are plain text, capped at 500 characters. Each connection can send 8 messages every 10 seconds. Reports are limited per IP as well.
+
+## Reports
+
+During a chat, and while the transcript is still on screen after the other person leaves, Report asks for a reason and an optional note. The report stores:
+
+- time, the reporter's country, the stranger's country, reason, and note
+- the transcript, labeled from the reporter’s side
+- the reported connection’s IP and a salted hash of both IPs
+
+The chat ends. The other person is told the stranger disconnected, not that they were reported. The reporter can click Next.
+
+Reports are written to `DATA_DIR/store.json` (default `./data`). A random `ip-salt` file is created beside it unless `IP_HASH_SALT` is set. Point `DATA_DIR` at a persistent disk so reports survive restarts. No external database is required.
+
+If email settings are missing, the report is still saved and nothing is sent.
+
+## Admin
+
+`/admin` is the private review page.
+
+- If `ADMIN_PASSWORD` is unset, the page says admin is turned off and does not show reports.
+- With a password set, sign in sets an HttpOnly session cookie.
+- Reports are listed newest first. You can mark one resolved, delete it, or ban the reported IP for 24 hours.
+- A ban is checked when a connection opens and when someone is matched. Active bans can be lifted from the same page.
+
+## Email
+
+Set either Resend or SMTP, plus both address variables. Resend wins when `RESEND_API_KEY` is present.
+
+| Variable | Purpose |
+| --- | --- |
+| `RESEND_API_KEY` | Resend API key |
+| `REPORT_FROM_EMAIL` | From address, for example `Afar <reports@example.com>` |
+| `REPORT_TO_EMAIL` | Where reports are sent |
+| `SMTP_HOST` | SMTP server, used only when Resend is unset |
+| `SMTP_PORT` | Default `587`. Port `465` uses implicit TLS |
+| `SMTP_USER` / `SMTP_PASS` | SMTP auth, when the server requires it |
+| `SMTP_SECURE` | `1` for implicit TLS |
+
+A failed send is logged and does not discard the saved report.
+
+## Other environment variables
+
+| Variable | Purpose |
+| --- | --- |
+| `PORT` | HTTP port, default `8080` |
+| `DATA_DIR` | Reports, bans, and the IP salt |
+| `ADMIN_PASSWORD` | Required to open `/admin` |
+| `TRUST_PROXY` | Set to `1` behind Render, Fly, or another reverse proxy so bans use the visitor IP |
+| `IP_HASH_SALT` | Optional stable salt for IP hashes |
+
+`GET /health` returns `{ "ok": true, "connections": N }`. The process closes open sockets on SIGTERM and SIGINT.
+
+## Deploy
+
+Matching state lives in memory. Run one instance. A second copy has its own queue and its own report file, and a sleeping machine drops every chat.
+
+### Docker
+
+```bash
+docker build -t afar .
+docker run --rm -p 8080:8080 \
+  -e ADMIN_PASSWORD='use-a-long-password' \
+  -e TRUST_PROXY=1 \
+  -e DATA_DIR=/data \
+  -v afar-data:/data \
+  afar
+```
+
+The container listens on `8080` and drops to an unprivileged user after fixing ownership of `DATA_DIR`.
+
+### Render
+
+`render.yaml` describes a Docker web service. In the Render dashboard, set `ADMIN_PASSWORD` and any email variables. `TRUST_PROXY` is already `1`.
+
+Render’s free web service disk is ephemeral unless you attach a persistent disk. To keep reports, add a disk mounted at `/var/data` (the `DATA_DIR` in the blueprint) on a plan that allows it:
+
+```yaml
+disk:
+  name: afar-data
+  mountPath: /var/data
+  sizeGB: 1
+```
+
+Custom domain: open the service, go to Settings → Custom Domains, add the domain, and create the CNAME record Render shows. HTTPS and WebSockets are handled by Render’s proxy.
+
+### Fly.io
+
+Create the volume before the first deploy, in the same region as `primary_region` in `fly.toml`:
+
+```bash
+fly apps create afar
+fly volumes create afar_data --size 1 --region iad
+fly secrets set ADMIN_PASSWORD='use-a-long-password' IP_HASH_SALT="$(openssl rand -hex 32)"
+fly deploy
+```
+
+`fly.toml` keeps one machine running so chats are not cut off by an automatic stop. Add email secrets the same way when you want them.
+
+Custom domain:
+
+```bash
+fly certs add chat.example.com
+```
+
+Add the A and AAAA records Fly prints, then check `fly certs show chat.example.com`. The service already redirects HTTP to HTTPS.
+
+## Tests
+
+```bash
+npm test
+npm run typecheck
+npm run e2e
+```
+
+`npm test` covers cross-country matching, the country shown to each person, skip and next, disconnects, rate limits, report storage, admin sign-in, resolve, delete, the 24-hour IP ban, and email that does nothing until it is configured. The browser script needs Playwright’s Chromium (`npx playwright install chromium`) and checks two pages matching, typing, messaging, and Skip.
