@@ -1,0 +1,842 @@
+import { COUNTRIES, countryMatches, countryName, flagEmoji } from "../countries.ts";
+import {
+  MESSAGE_MAX,
+  NOTE_MAX,
+  REPORT_REASONS,
+  type ClientMessage,
+  type ServerMessage,
+} from "../protocol.ts";
+
+const COUNTRY_KEY = "afar.country";
+const THEME_KEY = "afar.theme";
+
+type Phase = "landing" | "searching" | "chat" | "ended";
+type ThemeChoice = "system" | "light" | "dark";
+type EndReason = "partner" | "you" | "report";
+
+interface ChatLine {
+  from: "you" | "stranger" | "system";
+  text: string;
+}
+
+interface ChatUi {
+  root: HTMLElement;
+  status: HTMLElement;
+  messages: HTMLElement;
+  typing: HTMLElement;
+  reportBtn: HTMLButtonElement;
+  skipBtn: HTMLButtonElement;
+  changeBtn: HTMLButtonElement;
+  themeBtn: HTMLButtonElement;
+  input: HTMLInputElement;
+  sendBtn: HTMLButtonElement;
+  counter: HTMLElement;
+  sureHint: HTMLElement;
+}
+
+const found = document.querySelector<HTMLElement>("#app");
+if (!found) throw new Error("Missing #app");
+const view: HTMLElement = found;
+
+let phase: Phase = "landing";
+let selected = loadCountry();
+let theme = loadTheme();
+let countryLabel = "";
+let endReason: EndReason | null = null;
+let lines: ChatLine[] = [];
+let partnerTyping = false;
+let skipArmed = false;
+let skipTimer = 0;
+let reportSent = false;
+let canReport = false;
+let onlineCount: number | null = null;
+let banned = false;
+let ws: WebSocket | null = null;
+let reconnectTimer = 0;
+let attempt = 0;
+let pending: ClientMessage | null = null;
+let typing = false;
+let typingStop = 0;
+let typingPulse = 0;
+let lastSent = "";
+let chat: ChatUi | null = null;
+let onlineEl: HTMLElement | null = null;
+let countryButton: HTMLButtonElement | null = null;
+let countryOpen = false;
+let reportOpen = false;
+let reportBackdrop: HTMLElement | null = null;
+let landingNote = "";
+
+applyTheme(theme);
+showLanding();
+connectSocket();
+
+function loadCountry(): string | null {
+  const saved = storageGet(COUNTRY_KEY);
+  if (saved && COUNTRIES.some((country) => country.code === saved)) return saved;
+  return null;
+}
+
+function loadTheme(): ThemeChoice {
+  const saved = storageGet(THEME_KEY);
+  if (saved === "light" || saved === "dark" || saved === "system") return saved;
+  return "system";
+}
+
+function storageGet(key: string): string | null {
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function storageSet(key: string, value: string) {
+  try {
+    localStorage.setItem(key, value);
+  } catch {
+    /* private mode */
+  }
+}
+
+function resolvedTheme(): "light" | "dark" {
+  if (theme === "light" || theme === "dark") return theme;
+  return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+}
+
+function applyTheme(next: ThemeChoice) {
+  theme = next;
+  storageSet(THEME_KEY, next);
+  if (next === "system") delete document.documentElement.dataset.theme;
+  else document.documentElement.dataset.theme = next;
+  paintThemeButtons();
+}
+
+function paintThemeButtons() {
+  const other = resolvedTheme() === "dark" ? "light" : "dark";
+  for (const button of Array.from(document.querySelectorAll<HTMLButtonElement>("[data-theme-toggle]"))) {
+    button.textContent = other === "dark" ? "Dark" : "Light";
+    button.setAttribute("aria-label", `Switch to ${other} theme`);
+  }
+}
+
+function cycleTheme() {
+  applyTheme(resolvedTheme() === "dark" ? "light" : "dark");
+}
+
+function showLanding() {
+  phase = "landing";
+  chat = null;
+  closeReport();
+  view.replaceChildren(buildLanding());
+  paintThemeButtons();
+}
+
+function buildLanding(): HTMLElement {
+  const main = el("main", "landing");
+  const card = el("div", "card");
+  const title = el("h1", "wordmark");
+  title.textContent = "Afar";
+  const lede = el("p", "lede");
+  lede.textContent = "A text chat with a stranger from anywhere.";
+  const label = el("label", "field-label");
+  label.htmlFor = "country-button";
+  label.textContent = "Your country";
+  const combo = buildCountryCombo();
+  const hint = el("p", "hint");
+  hint.textContent = "Shown to the stranger you match with.";
+  const start = button("Start chatting", "btn primary");
+  start.dataset.testid = "start";
+  start.disabled = selected === null;
+  start.addEventListener("click", () => {
+    if (!selected) return;
+    start.disabled = true;
+    begin(selected);
+  });
+  const guidelines = el("p", "guidelines");
+  guidelines.dataset.testid = "guidelines";
+  guidelines.textContent = "Be respectful · No harassment or explicit content";
+  const note = el("p", "hint");
+  note.dataset.testid = "landing-note";
+  note.textContent = landingNote;
+  note.hidden = landingNote.length === 0;
+  landingNote = "";
+  const footer = el("div", "footer-row");
+  onlineEl = el("p", "online");
+  onlineEl.dataset.testid = "online";
+  onlineEl.textContent = onlineCount === null ? "" : `${onlineCount} online`;
+  const themeBtn = button("Theme", "btn ghost");
+  themeBtn.dataset.themeToggle = "true";
+  themeBtn.dataset.testid = "theme";
+  themeBtn.addEventListener("click", cycleTheme);
+  footer.append(onlineEl, themeBtn);
+  card.append(title, lede, label, combo, hint, start, guidelines, note, footer);
+  main.append(card);
+  return main;
+}
+
+function buildCountryCombo(): HTMLElement {
+  const wrap = el("div", "combo");
+  countryButton = button("", "country-trigger");
+  countryButton.id = "country-button";
+  countryButton.dataset.testid = "country-button";
+  countryButton.setAttribute("aria-haspopup", "listbox");
+  countryButton.setAttribute("aria-expanded", "false");
+  paintCountryButton();
+  const panel = el("div", "country-panel");
+  panel.hidden = true;
+  const search = document.createElement("input");
+  search.className = "search-input";
+  search.type = "search";
+  search.placeholder = "Search countries";
+  search.setAttribute("aria-label", "Search countries");
+  search.autocomplete = "off";
+  search.dataset.testid = "country-search";
+  const list = el("ul", "country-list");
+  list.id = "country-list";
+  list.setAttribute("role", "listbox");
+  panel.append(search, list);
+  let highlight = 0;
+
+  const renderList = () => {
+    list.replaceChildren();
+    const query = search.value;
+    const options: { code: string; name: string }[] = [];
+    for (const country of COUNTRIES) {
+      if (countryMatches(country, query)) options.push(country);
+    }
+    if (options.length === 0) {
+      const empty = el("li", "quiet");
+      empty.textContent = "No matches";
+      list.append(empty);
+      return;
+    }
+    highlight = Math.min(highlight, options.length - 1);
+    options.forEach((option, index) => {
+      const item = document.createElement("li");
+      const choice = button("", "country-option");
+      choice.type = "button";
+      choice.setAttribute("role", "option");
+      choice.dataset.code = option.code;
+      choice.dataset.testid = "country-option";
+      choice.setAttribute("aria-selected", option.code === selected ? "true" : "false");
+      choice.classList.toggle("is-active", index === highlight);
+      const flag = el("span", "flag");
+      flag.textContent = flagEmoji(option.code);
+      flag.setAttribute("aria-hidden", "true");
+      const name = el("span", "");
+      name.textContent = option.name;
+      choice.append(flag, name);
+      choice.addEventListener("click", () => {
+        chooseCountry(option.code);
+        closeCountryPanel();
+      });
+      item.append(choice);
+      list.append(item);
+    });
+  };
+
+  const openCountry = () => {
+    countryOpen = true;
+    panel.hidden = false;
+    countryButton?.setAttribute("aria-expanded", "true");
+    highlight = 0;
+    search.value = "";
+    renderList();
+    search.focus();
+  };
+
+  const closeCountryPanel = () => {
+    countryOpen = false;
+    panel.hidden = true;
+    countryButton?.setAttribute("aria-expanded", "false");
+    countryButton?.focus();
+  };
+
+  countryButton.addEventListener("click", () => {
+    if (countryOpen) closeCountryPanel();
+    else openCountry();
+  });
+  search.addEventListener("input", () => {
+    highlight = 0;
+    renderList();
+  });
+  search.addEventListener("keydown", (event) => {
+    const options = Array.from(list.querySelectorAll<HTMLButtonElement>(".country-option"));
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      highlight = Math.min(options.length - 1, highlight + 1);
+      renderList();
+    } else if (event.key === "ArrowUp") {
+      event.preventDefault();
+      highlight = Math.max(0, highlight - 1);
+      renderList();
+    } else if (event.key === "Enter") {
+      event.preventDefault();
+      const code = options[highlight]?.dataset.code;
+      if (code) {
+        chooseCountry(code);
+        closeCountryPanel();
+      }
+    } else if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      closeCountryPanel();
+    }
+  });
+  document.addEventListener("click", (event) => {
+    if (!countryOpen) return;
+    if (event.target instanceof Node && wrap.contains(event.target)) return;
+    closeCountryPanel();
+  });
+  wrap.append(countryButton, panel);
+  return wrap;
+}
+
+function paintCountryButton() {
+  if (!countryButton) return;
+  countryButton.replaceChildren();
+  const name = el("span", "name");
+  const flag = el("span", "flag");
+  flag.textContent = selected ? flagEmoji(selected) : "🌐";
+  flag.setAttribute("aria-hidden", "true");
+  const text = el("span", "");
+  text.textContent = selected ? countryName(selected) : "Choose a country";
+  name.append(flag, text);
+  const caret = el("span", "caret");
+  caret.textContent = "▾";
+  caret.setAttribute("aria-hidden", "true");
+  countryButton.append(name, caret);
+}
+
+function chooseCountry(code: string) {
+  selected = code;
+  storageSet(COUNTRY_KEY, code);
+  paintCountryButton();
+  const start = document.querySelector<HTMLButtonElement>("[data-testid=start]");
+  if (start) start.disabled = false;
+}
+
+
+function begin(country: string) {
+  storageSet(COUNTRY_KEY, country);
+  phase = "searching";
+  lines = [];
+  reportSent = false;
+  canReport = false;
+  ensureChat();
+  updateChrome();
+  send({ type: "join", country });
+}
+
+function ensureChat() {
+  if (chat) return;
+  chat = buildChat();
+  view.replaceChildren(chat.root);
+  for (const line of lines) chat.messages.append(renderLine(line));
+  paintThemeButtons();
+}
+
+function buildChat(): ChatUi {
+  const root = el("section", "chat");
+  const column = el("div", "chat-column");
+  const top = el("header", "topbar");
+  const logo = el("p", "logo");
+  logo.textContent = "Afar";
+  const statusBlock = el("div", "status-block");
+  const status = el("p", "status");
+  status.dataset.testid = "status";
+  status.setAttribute("aria-live", "polite");
+  const changeBtn = button("Change country", "linkish");
+  changeBtn.dataset.testid = "change-country";
+  changeBtn.addEventListener("click", () => {
+    send({ type: "leave" });
+    showLanding();
+  });
+  statusBlock.append(status, changeBtn);
+  const actions = el("div", "actions");
+  const themeBtn = button("Theme", "btn ghost");
+  themeBtn.dataset.themeToggle = "true";
+  themeBtn.addEventListener("click", cycleTheme);
+  const reportBtn = button("Report", "btn ghost");
+  reportBtn.dataset.testid = "report";
+  reportBtn.addEventListener("click", openReport);
+  const skipBtn = button("Skip", "btn");
+  skipBtn.dataset.testid = "skip";
+  skipBtn.addEventListener("click", onSkipClick);
+  actions.append(themeBtn, reportBtn, skipBtn);
+  top.append(logo, statusBlock, actions);
+
+  const messages = el("div", "messages");
+  messages.dataset.testid = "messages";
+  messages.setAttribute("aria-live", "polite");
+  const typingLine = el("p", "typing");
+  typingLine.dataset.testid = "typing";
+  typingLine.setAttribute("aria-live", "polite");
+  const sureHint = el("p", "sure-hint");
+  sureHint.hidden = true;
+
+  const composerWrap = el("div", "composer-wrap");
+  const counter = el("p", "counter");
+  const form = document.createElement("form");
+  form.className = "composer";
+  const input = document.createElement("input");
+  input.type = "text";
+  input.maxLength = MESSAGE_MAX;
+  input.autocomplete = "off";
+  input.enterKeyHint = "send";
+  input.setAttribute("aria-label", "Message");
+  input.dataset.testid = "message-input";
+  const sendBtn = button("Send", "btn primary");
+  sendBtn.dataset.testid = "send";
+  sendBtn.type = "submit";
+  form.append(input, sendBtn);
+  composerWrap.append(counter, form);
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    submitMessage(input, counter, sendBtn);
+  });
+  input.addEventListener("input", () => {
+    paintCounter(input, counter);
+    sendBtn.disabled = phase !== "chat" || input.value.trim().length === 0;
+    if (input.value.length === 0) stopTyping();
+    else onTypingActivity();
+  });
+
+  column.append(top, messages, typingLine, sureHint, composerWrap);
+  root.append(column);
+  return { root, status, messages, typing: typingLine, reportBtn, skipBtn, changeBtn, themeBtn, input, sendBtn, counter, sureHint };
+}
+
+function submitMessage(input: HTMLInputElement, counter: HTMLElement, sendBtn: HTMLButtonElement) {
+  const text = input.value.trim();
+  if (!text || phase !== "chat") return;
+  if ([...text].length > MESSAGE_MAX) return;
+  lastSent = text;
+  input.value = "";
+  paintCounter(input, counter);
+  sendBtn.disabled = true;
+  stopTyping();
+  addLine({ from: "you", text });
+  send({ type: "message", text });
+}
+
+function paintCounter(input: HTMLInputElement, counter: HTMLElement) {
+  const length = [...input.value].length;
+  counter.textContent = length > 400 ? `${length}/${MESSAGE_MAX}` : "";
+}
+
+function onSkipClick() {
+  if (phase === "ended") {
+    send({ type: "next" });
+    return;
+  }
+  if (phase !== "chat") return;
+  if (!skipArmed) armSkip();
+  else confirmSkip();
+}
+
+function armSkip() {
+  skipArmed = true;
+  window.clearTimeout(skipTimer);
+  skipTimer = window.setTimeout(disarmSkip, 4000);
+  updateChrome();
+}
+
+function disarmSkip() {
+  skipArmed = false;
+  window.clearTimeout(skipTimer);
+  updateChrome();
+}
+
+function confirmSkip() {
+  disarmSkip();
+  stopTyping();
+  send({ type: "skip" });
+}
+
+function updateChrome() {
+  if (!chat) return;
+  chat.status.textContent = headerText();
+  document.title = phase === "landing" ? "Afar" : `${headerText()} · Afar`;
+  chat.changeBtn.hidden = phase === "chat";
+  chat.reportBtn.hidden = !(canReport && !reportSent && (phase === "chat" || phase === "ended"));
+  chat.skipBtn.hidden = phase === "searching";
+  chat.skipBtn.textContent = phase === "ended" ? "Next" : skipArmed ? "Sure?" : "Skip";
+  chat.skipBtn.classList.toggle("armed", skipArmed && phase === "chat");
+  chat.skipBtn.setAttribute("aria-label", phase === "ended" ? "Next stranger" : skipArmed ? "Sure? Skip this chat" : "Skip");
+  chat.sureHint.hidden = !(skipArmed && phase === "chat");
+  chat.sureHint.textContent = "Click again to skip";
+  chat.input.disabled = phase !== "chat";
+  chat.input.placeholder = phase === "chat" ? "Write a message" : phase === "ended" ? "Chat ended" : "Looking for a stranger…";
+  chat.sendBtn.disabled = phase !== "chat" || chat.input.value.trim().length === 0;
+  chat.typing.hidden = !(partnerTyping && phase === "chat");
+  chat.typing.textContent = partnerTyping && phase === "chat" ? "Stranger is typing…" : "";
+}
+
+function headerText(): string {
+  if (phase === "searching") return "Looking for a stranger…";
+  if (phase === "chat") return `Connected with a stranger · ${countryLabel}`;
+  if (endReason === "report") return "Report sent";
+  if (endReason === "you") return "You disconnected";
+  return "Stranger disconnected";
+}
+
+function addLine(line: ChatLine) {
+  lines.push(line);
+  if (!chat) return;
+  chat.messages.append(renderLine(line));
+  chat.messages.scrollTop = chat.messages.scrollHeight;
+}
+
+function clearLines() {
+  lines = [];
+  chat?.messages.replaceChildren();
+}
+
+function renderLine(line: ChatLine): HTMLElement {
+  if (line.from === "system") {
+    const node = el("p", "system");
+    node.dataset.from = "system";
+    node.textContent = line.text;
+    return node;
+  }
+  const row = el("div", `row ${line.from}`);
+  row.dataset.from = line.from;
+  const bubble = el("div", "bubble");
+  bubble.textContent = line.text;
+  row.append(bubble);
+  return row;
+}
+
+function openReport() {
+  if (reportOpen || !canReport || reportSent) return;
+  reportOpen = true;
+  const backdrop = el("div", "backdrop");
+  backdrop.dataset.testid = "report-dialog";
+  const dialog = el("div", "dialog");
+  dialog.setAttribute("role", "dialog");
+  dialog.setAttribute("aria-modal", "true");
+  dialog.setAttribute("aria-labelledby", "report-title");
+  const title = el("h2", "");
+  title.id = "report-title";
+  title.textContent = "Report this chat";
+  const copy = el("p", "quiet");
+  copy.textContent = "This ends the conversation and sends it to the site owner.";
+  const reasons = document.createElement("fieldset");
+  reasons.className = "reasons";
+  const legend = document.createElement("legend");
+  legend.className = "field-label";
+  legend.textContent = "Reason";
+  reasons.append(legend);
+  for (const reason of REPORT_REASONS) {
+    const label = document.createElement("label");
+    const radio = document.createElement("input");
+    radio.type = "radio";
+    radio.name = "reason";
+    radio.value = reason.id;
+    const text = el("span", "");
+    text.textContent = reason.label;
+    label.append(radio, text);
+    reasons.append(label);
+  }
+  const noteLabel = el("label", "field-label");
+  noteLabel.htmlFor = "report-note";
+  noteLabel.textContent = "Note, optional";
+  const note = document.createElement("textarea");
+  note.id = "report-note";
+  note.maxLength = NOTE_MAX;
+  note.rows = 3;
+  note.placeholder = "What happened?";
+  note.dataset.testid = "report-note";
+  const error = el("p", "form-error");
+  error.hidden = true;
+  const actions = el("div", "dialog-actions");
+  const cancel = button("Cancel", "btn ghost");
+  cancel.addEventListener("click", closeReport);
+  const submit = button("Submit report", "btn danger");
+  submit.dataset.testid = "report-submit";
+  submit.addEventListener("click", () => {
+    const picked = reasons.querySelector<HTMLInputElement>("input:checked")?.value;
+    if (!picked) {
+      error.hidden = false;
+      error.textContent = "Choose a reason.";
+      return;
+    }
+    submit.disabled = true;
+    error.hidden = true;
+    send({ type: "report", reason: picked, note: note.value });
+  });
+  actions.append(cancel, submit);
+  dialog.append(title, copy, reasons, noteLabel, note, error, actions);
+  backdrop.append(dialog);
+  backdrop.addEventListener("click", (event) => {
+    if (event.target === backdrop) closeReport();
+  });
+  dialog.addEventListener("keydown", (event) => {
+    if (event.key !== "Tab") return;
+    const focusable = Array.from(dialog.querySelectorAll<HTMLElement>("button, textarea, input")).filter((node) => !node.hasAttribute("disabled"));
+    const first = focusable[0];
+    const last = focusable[focusable.length - 1];
+    if (!first || !last) return;
+    if (event.shiftKey && document.activeElement === first) {
+      event.preventDefault();
+      last.focus();
+    } else if (!event.shiftKey && document.activeElement === last) {
+      event.preventDefault();
+      first.focus();
+    }
+  });
+  chat?.root.setAttribute("aria-hidden", "true");
+  view.append(backdrop);
+  reportBackdrop = backdrop;
+  reasons.querySelector<HTMLInputElement>("input")?.focus();
+}
+
+function closeReport() {
+  reportOpen = false;
+  reportBackdrop?.remove();
+  reportBackdrop = null;
+  chat?.root.removeAttribute("aria-hidden");
+}
+
+function setReportError(text: string) {
+  const error = reportBackdrop?.querySelector<HTMLElement>(".form-error");
+  const submit = reportBackdrop?.querySelector<HTMLButtonElement>("[data-testid='report-submit']");
+  if (!error) return;
+  error.hidden = false;
+  error.textContent = text;
+  if (submit) submit.disabled = false;
+}
+
+function connectSocket() {
+  if (banned) return;
+  if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
+  const proto = location.protocol === "https:" ? "wss:" : "ws:";
+  const socket = new WebSocket(`${proto}//${location.host}/ws`);
+  ws = socket;
+  let opened = false;
+  socket.addEventListener("open", () => {
+    opened = true;
+    attempt = 0;
+    flushPending();
+  });
+  socket.addEventListener("message", (event) => {
+    let message: ServerMessage;
+    try {
+      message = JSON.parse(String(event.data)) as ServerMessage;
+    } catch {
+      return;
+    }
+    onServer(message);
+  });
+  socket.addEventListener("close", () => {
+    if (ws === socket) ws = null;
+    if (banned) return;
+    if (opened && phase === "chat") {
+      phase = "ended";
+      endReason = "you";
+      partnerTyping = false;
+      canReport = !reportSent;
+      stopTyping();
+      disarmSkip();
+      addLine({ from: "system", text: "You disconnected" });
+      updateChrome();
+    } else if (opened && phase === "searching") {
+      landingNote = "You disconnected";
+      showLanding();
+    }
+    scheduleReconnect();
+  });
+}
+
+function scheduleReconnect() {
+  if (banned) return;
+  window.clearTimeout(reconnectTimer);
+  const delay = Math.min(8000, 400 * 2 ** attempt);
+  attempt += 1;
+  reconnectTimer = window.setTimeout(connectSocket, delay);
+}
+
+function flushPending() {
+  if (!pending || !ws || ws.readyState !== WebSocket.OPEN) return;
+  ws.send(JSON.stringify(pending));
+  pending = null;
+}
+
+function send(message: ClientMessage) {
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify(message));
+    return;
+  }
+  if (message.type === "typing" || message.type === "message") return;
+  pending = message;
+  connectSocket();
+}
+
+function onServer(message: ServerMessage) {
+  if (message.type === "online") {
+    onlineCount = message.count;
+    if (onlineEl) onlineEl.textContent = `${message.count} online`;
+    return;
+  }
+  if (message.type === "banned") {
+    banned = true;
+    showBanned(message.text);
+    return;
+  }
+  if (message.type === "status") {
+    if (message.state === "connected" && message.countryName) countryLabel = message.countryName;
+    if (message.state === "idle") {
+      showLanding();
+      return;
+    }
+    if (message.state === "searching") {
+      phase = "searching";
+      endReason = null;
+      reportSent = false;
+      canReport = false;
+      partnerTyping = false;
+      disarmSkip();
+      stopTyping();
+      ensureChat();
+      clearLines();
+      updateChrome();
+      return;
+    }
+    if (message.state === "connected") {
+      phase = "chat";
+      endReason = null;
+      canReport = true;
+      reportSent = false;
+      ensureChat();
+      updateChrome();
+      if (!reportOpen) chat?.input.focus();
+      return;
+    }
+    phase = "ended";
+    endReason = message.endReason ?? "partner";
+    partnerTyping = false;
+    if (endReason === "report") {
+      reportSent = true;
+      canReport = false;
+      closeReport();
+    } else {
+      canReport = !reportSent;
+    }
+    stopTyping();
+    disarmSkip();
+    ensureChat();
+    updateChrome();
+    return;
+  }
+  if (message.type === "system") {
+    ensureChat();
+    addLine({ from: "system", text: message.text });
+    return;
+  }
+  if (message.type === "chat") {
+    ensureChat();
+    addLine({ from: "stranger", text: message.text });
+    return;
+  }
+  if (message.type === "typing") {
+    partnerTyping = message.active && phase === "chat";
+    updateChrome();
+    return;
+  }
+  if (message.type === "report_received") {
+    reportSent = true;
+    canReport = false;
+    closeReport();
+    updateChrome();
+    return;
+  }
+  if (message.type === "error") {
+    if (message.code === "rate_limit" && lastSent) {
+      const last = lines[lines.length - 1];
+      if (last?.from === "you" && last.text === lastSent && chat) {
+        lines.pop();
+        chat.messages.lastElementChild?.remove();
+        chat.input.value = lastSent;
+      }
+    }
+    if (reportOpen && ["report_failed", "note", "bad_reason", "no_session", "already_reported", "report_limit"].includes(message.code)) {
+      setReportError(message.text);
+    }
+    ensureChat();
+    addLine({ from: "system", text: message.text });
+    updateChrome();
+  }
+}
+
+function showBanned(text: string) {
+  closeReport();
+  chat = null;
+  ws?.close();
+  const main = el("main", "landing");
+  const card = el("div", "card");
+  const title = el("h1", "wordmark");
+  title.textContent = "Afar";
+  const copy = el("p", "lede");
+  copy.dataset.testid = "banned";
+  copy.textContent = text;
+  card.append(title, copy);
+  main.append(card);
+  view.replaceChildren(main);
+}
+
+function onTypingActivity() {
+  if (phase !== "chat") return;
+  if (!typing) {
+    typing = true;
+    send({ type: "typing", active: true });
+    window.clearInterval(typingPulse);
+    typingPulse = window.setInterval(() => {
+      if (typing) send({ type: "typing", active: true });
+    }, 2000);
+  }
+  window.clearTimeout(typingStop);
+  typingStop = window.setTimeout(stopTyping, 1200);
+}
+
+function stopTyping() {
+  window.clearTimeout(typingStop);
+  window.clearInterval(typingPulse);
+  if (!typing) return;
+  typing = false;
+  send({ type: "typing", active: false });
+}
+
+window.addEventListener("keydown", (event) => {
+  if (event.key !== "Escape") return;
+  if (reportOpen) {
+    event.preventDefault();
+    closeReport();
+    return;
+  }
+  if (countryOpen) return;
+  if (phase !== "chat") return;
+  event.preventDefault();
+  if (!skipArmed) armSkip();
+  else confirmSkip();
+});
+
+window.addEventListener("pagehide", () => {
+  stopTyping();
+  ws?.close();
+});
+
+function el<K extends keyof HTMLElementTagNameMap>(tag: K, className: string): HTMLElementTagNameMap[K] {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  return node;
+}
+
+function button(text: string, className: string): HTMLButtonElement {
+  const node = document.createElement("button");
+  node.type = "button";
+  node.className = className;
+  node.textContent = text;
+  return node;
+}
