@@ -5,6 +5,7 @@ export const RATE_WINDOW_MS = 10_000;
 export const TYPING_IDLE_MS = 3_000;
 export const REPORTS_PER_HOUR = 8;
 export const BAN_MS = 24 * 60 * 60 * 1000;
+export const PERMANENT_BAN_MS = 999 * 24 * 60 * 60 * 1000;
 export const TRANSCRIPT_MAX = 200;
 export const QUESTION_COOLDOWN_MS = 3_000;
 

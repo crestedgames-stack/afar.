@@ -1,7 +1,10 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { BAN_MS, isReportReason, type ReportInput, type ReportRecord } from "./protocol.ts";
+import { BAN_MS, PERMANENT_BAN_MS, isReportReason, type ReportInput, type ReportRecord } from "./protocol.ts";
+
+export type BanLength = "day" | "permanent";
+export type StorageKind = "file" | "postgres";
 
 export interface BanRecord {
   ip: string;
@@ -9,11 +12,46 @@ export interface BanRecord {
   until: string;
   createdAt: string;
   reportId: string;
+  /** Set on bans created as permanent. Older records omit it and are classified by duration. */
+  permanent?: boolean;
 }
+
+export interface ReportStore {
+  init(): Promise<void>;
+  hashIp(ip: string): string;
+  listReports(): ReportRecord[];
+  listBans(now?: number): BanRecord[];
+  isBanned(ip: string, now?: number): boolean;
+  addReport(input: ReportInput, now?: Date): Promise<ReportRecord>;
+  resolveReport(id: string, now?: Date): Promise<ReportRecord | null>;
+  deleteReport(id: string): Promise<boolean>;
+  banReportedIp(id: string, now?: number, length?: BanLength): Promise<BanRecord | null>;
+  liftBan(ip: string): Promise<boolean>;
+}
+
+export type SqlQuery = (text: string, params?: unknown[]) => Promise<unknown>;
 
 interface DiskShape {
   reports: ReportRecord[];
   bans: BanRecord[];
+  salt?: string;
+}
+
+export function banLengthMs(length: BanLength): number {
+  return length === "permanent" ? PERMANENT_BAN_MS : BAN_MS;
+}
+
+/** 24h bans stay 24h. A 999-day span, or the permanent flag, is labeled Permanent. */
+export function isPermanentBan(ban: BanRecord): boolean {
+  if (ban.permanent === true) return true;
+  const created = Date.parse(ban.createdAt);
+  const until = Date.parse(ban.until);
+  if (!Number.isFinite(created) || !Number.isFinite(until)) return false;
+  return until - created >= PERMANENT_BAN_MS - BAN_MS;
+}
+
+export function banTypeLabel(ban: BanRecord): "24h" | "Permanent" {
+  return isPermanentBan(ban) ? "Permanent" : "24h";
 }
 
 function isReport(value: unknown): value is ReportRecord {
@@ -41,49 +79,44 @@ function isBan(value: unknown): value is BanRecord {
     && typeof ban.ipHash === "string"
     && typeof ban.until === "string"
     && typeof ban.createdAt === "string"
-    && typeof ban.reportId === "string";
+    && typeof ban.reportId === "string"
+    && (ban.permanent === undefined || typeof ban.permanent === "boolean");
 }
 
-export class Store {
-  private readonly dir: string;
-  private reports: ReportRecord[] = [];
-  private bans: BanRecord[] = [];
-  private chain: Promise<void> = Promise.resolve();
-  private salt = "";
-  private readonly file: string;
-  private readonly saltFile: string;
-
-  constructor(dir: string, salt?: string) {
-    this.dir = dir;
-    this.file = path.join(dir, "store.json");
-    this.saltFile = path.join(dir, "ip-salt");
-    this.salt = salt?.trim() ?? "";
-  }
-
-  async init(): Promise<void> {
-    await mkdir(this.dir, { recursive: true });
-    if (!this.salt) {
-      try {
-        this.salt = (await readFile(this.saltFile, "utf8")).trim();
-      } catch (error) {
-        const code = (error as NodeJS.ErrnoException).code;
-        if (code !== "ENOENT") throw error;
-        this.salt = randomBytes(32).toString("hex");
-        await writeFile(this.saltFile, this.salt, { encoding: "utf8", mode: 0o600 });
-      }
-    }
-    if (!this.salt) throw new Error("IP hash salt is empty");
+function readSnapshot(value: unknown): DiskShape {
+  let data = value;
+  if (typeof data === "string") {
     try {
-      const raw = await readFile(this.file, "utf8");
-      const parsed = JSON.parse(raw) as Partial<DiskShape>;
-      this.reports = Array.isArray(parsed.reports) ? parsed.reports.filter(isReport) : [];
-      this.bans = Array.isArray(parsed.bans) ? parsed.bans.filter(isBan) : [];
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      if (code === "ENOENT") return;
-      throw error;
+      data = JSON.parse(data) as unknown;
+    } catch {
+      data = null;
     }
   }
+  if (!data || typeof data !== "object") return { reports: [], bans: [] };
+  const parsed = data as Partial<DiskShape>;
+  return {
+    reports: Array.isArray(parsed.reports) ? parsed.reports.filter(isReport) : [],
+    bans: Array.isArray(parsed.bans) ? parsed.bans.filter(isBan) : [],
+    salt: typeof parsed.salt === "string" ? parsed.salt : undefined,
+  };
+}
+
+function rowsOf(result: unknown): Record<string, unknown>[] {
+  if (Array.isArray(result)) return result.filter((row): row is Record<string, unknown> => !!row && typeof row === "object");
+  if (result && typeof result === "object" && Array.isArray((result as { rows?: unknown }).rows)) {
+    return rowsOf((result as { rows: unknown }).rows);
+  }
+  return [];
+}
+
+abstract class MemoryStore implements ReportStore {
+  protected reports: ReportRecord[] = [];
+  protected bans: BanRecord[] = [];
+  protected salt = "";
+  private chain: Promise<void> = Promise.resolve();
+
+  abstract init(): Promise<void>;
+  protected abstract persist(): Promise<void>;
 
   hashIp(ip: string): string {
     return createHash("sha256").update(this.salt).update("\0").update(ip).digest("hex");
@@ -139,14 +172,16 @@ export class Store {
     });
   }
 
-  async banReportedIp(id: string, now = Date.now()): Promise<BanRecord | null> {
+  async banReportedIp(id: string, now = Date.now(), length: BanLength = "day"): Promise<BanRecord | null> {
     return this.mutate(async () => {
       const report = this.reports.find((item) => item.id === id);
       if (!report) return null;
-      const until = new Date(now + BAN_MS).toISOString();
+      const until = new Date(now + banLengthMs(length)).toISOString();
+      const permanent = length === "permanent";
       const existing = this.bans.find((ban) => ban.ip === report.reportedIp && Date.parse(ban.until) > now);
       if (existing) {
         if (Date.parse(existing.until) < Date.parse(until)) existing.until = until;
+        if (permanent) existing.permanent = true;
         existing.reportId = report.id;
         await this.persist();
         return existing;
@@ -157,6 +192,7 @@ export class Store {
         until,
         createdAt: new Date(now).toISOString(),
         reportId: report.id,
+        ...(permanent ? { permanent: true } : {}),
       };
       this.bans.push(ban);
       await this.persist();
@@ -174,16 +210,130 @@ export class Store {
     });
   }
 
+  protected replaceContents(snapshot: DiskShape) {
+    this.reports = snapshot.reports;
+    this.bans = snapshot.bans;
+  }
+
+  protected snapshot(): DiskShape {
+    return { reports: this.reports, bans: this.bans, salt: this.salt };
+  }
+
   private async mutate<T>(fn: () => Promise<T>): Promise<T> {
     const run = this.chain.then(fn);
     this.chain = run.then(() => undefined, () => undefined);
     return run;
   }
+}
 
-  private async persist(): Promise<void> {
+export class Store extends MemoryStore {
+  private readonly dir: string;
+  private readonly file: string;
+  private readonly saltFile: string;
+
+  constructor(dir: string, salt?: string) {
+    super();
+    this.dir = dir;
+    this.file = path.join(dir, "store.json");
+    this.saltFile = path.join(dir, "ip-salt");
+    this.salt = salt?.trim() ?? "";
+  }
+
+  async init(): Promise<void> {
+    await mkdir(this.dir, { recursive: true });
+    if (!this.salt) {
+      try {
+        this.salt = (await readFile(this.saltFile, "utf8")).trim();
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code !== "ENOENT") throw error;
+        this.salt = randomBytes(32).toString("hex");
+        await writeFile(this.saltFile, this.salt, { encoding: "utf8", mode: 0o600 });
+      }
+    }
+    if (!this.salt) throw new Error("IP hash salt is empty");
+    try {
+      const raw = await readFile(this.file, "utf8");
+      this.replaceContents(readSnapshot(JSON.parse(raw) as unknown));
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "ENOENT") return;
+      throw error;
+    }
+  }
+
+  protected async persist(): Promise<void> {
     const payload: DiskShape = { reports: this.reports, bans: this.bans };
     const tmp = `${this.file}.${process.pid}.tmp`;
     await writeFile(tmp, JSON.stringify(payload, null, 2), "utf8");
     await rename(tmp, this.file);
   }
+}
+
+const STORE_TABLE = `CREATE TABLE IF NOT EXISTS afar_store (
+  id integer PRIMARY KEY,
+  payload jsonb NOT NULL
+)`;
+
+export class PostgresStore extends MemoryStore {
+  private readonly sql: SqlQuery;
+
+  constructor(sql: SqlQuery, salt?: string) {
+    super();
+    this.sql = sql;
+    this.salt = salt?.trim() ?? "";
+  }
+
+  async init(): Promise<void> {
+    await this.sql(STORE_TABLE);
+    const result = await this.sql("SELECT payload FROM afar_store WHERE id = 1");
+    const row = rowsOf(result)[0];
+    const snapshot = readSnapshot(row?.payload);
+    this.replaceContents(snapshot);
+    if (!this.salt) this.salt = snapshot.salt?.trim() ?? "";
+    if (!this.salt) {
+      this.salt = randomBytes(32).toString("hex");
+      await this.persist();
+    }
+    if (!this.salt) throw new Error("IP hash salt is empty");
+  }
+
+  protected async persist(): Promise<void> {
+    await this.sql(
+      `INSERT INTO afar_store (id, payload) VALUES (1, $1::jsonb)
+       ON CONFLICT (id) DO UPDATE SET payload = EXCLUDED.payload`,
+      [JSON.stringify(this.snapshot())],
+    );
+  }
+}
+
+async function neonQuery(databaseUrl: string): Promise<SqlQuery> {
+  const { neon } = await import("@neondatabase/serverless");
+  const sql = neon(databaseUrl);
+  return (text, params = []) => sql.query(text, params);
+}
+
+export async function openStore(options: {
+  dataDir: string;
+  salt?: string;
+  databaseUrl?: string;
+  sql?: SqlQuery;
+}): Promise<{ store: ReportStore; kind: StorageKind }> {
+  const databaseUrl = options.databaseUrl?.trim() || "";
+  if (databaseUrl || options.sql) {
+    try {
+      const sql = options.sql ?? await neonQuery(databaseUrl);
+      const store = new PostgresStore(sql, options.salt);
+      await store.init();
+      console.log("Storage: postgres");
+      return { store, kind: "postgres" };
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : "connection failed";
+      console.error(`Storage: Postgres is unreachable (${detail}). Using the file store.`);
+    }
+  }
+  const store = new Store(options.dataDir, options.salt);
+  await store.init();
+  console.log("Storage: file");
+  return { store, kind: "file" };
 }

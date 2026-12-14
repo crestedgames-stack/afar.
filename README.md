@@ -47,7 +47,7 @@ During a chat, and while the transcript is still on screen after the other perso
 
 The chat ends. The other person is told the stranger disconnected, not that they were reported. The reporter can click Next.
 
-Reports are written to `DATA_DIR/store.json` (default `./data`). A random `ip-salt` file is created beside it unless `IP_HASH_SALT` is set. Point `DATA_DIR` at a persistent disk so reports survive restarts. No external database is required.
+Reports and bans are written to `DATA_DIR/store.json` (default `./data`) unless `DATABASE_URL` is set. A random `ip-salt` file is created beside the file store unless `IP_HASH_SALT` is set. Render's free disk is wiped on restart, so set `DATABASE_URL` to a Neon Postgres URL when you need the reports to survive. If that database cannot be reached at startup, Afar logs the error and uses the file store instead. The process logs `Storage: postgres` or `Storage: file`.
 
 If email settings are missing, the report is still saved and nothing is sent.
 
@@ -57,8 +57,9 @@ If email settings are missing, the report is still saved and nothing is sent.
 
 - If `ADMIN_PASSWORD` is unset, the page says admin is turned off and does not show reports.
 - With a password set, sign in sets an HttpOnly session cookie.
-- Reports are listed newest first. Each one shows the offender IP and its hash. You can mark one resolved, delete it, or ban that IP for 24 hours.
-- Active bans list the offender IP next to its hash. Lift ban removes that IP. A ban is checked when a connection opens and when someone is matched.
+- Reports are listed newest first. Each one shows the offender IP and its hash. You can mark one resolved, delete it, ban that IP for 24 hours, or ban it permanently.
+- A permanent ban is stored for 999 days and labeled Permanent. Older bans that have no type still count as 24-hour bans.
+- Active bans list the type (24h or Permanent), the offender IP, its hash, and the until date. Lift ban removes that IP. A ban is checked when a connection opens. A banned visitor sees "You can't connect right now. Try again later." as soon as the socket connects.
 
 ## Email
 
@@ -86,6 +87,7 @@ A failed send is logged and does not discard the saved report.
 | `TRUST_PROXY` | Set to `1` behind Render, Fly, or another reverse proxy so bans use the visitor IP |
 | `IP_HASH_SALT` | Optional stable salt for IP hashes |
 | `DEEPL_API_KEY` | Optional. When set, the server translates with DeepL Free. When unset, each browser translates with MyMemory |
+| `DATABASE_URL` | Optional Neon Postgres URL. When set, reports and bans are stored there. When unset or unreachable, Afar uses files in `DATA_DIR` |
 
 `GET /health` returns `{ "ok": true, "connections": N }`. The process closes open sockets on SIGTERM and SIGINT.
 
@@ -111,7 +113,7 @@ The container listens on `8080` and drops to an unprivileged user after fixing o
 
 `render.yaml` describes a Docker web service. In the Render dashboard, set `ADMIN_PASSWORD` and any email variables. `TRUST_PROXY` is already `1`.
 
-Render’s free web service disk is ephemeral unless you attach a persistent disk. To keep reports, add a disk mounted at `/var/data` (the `DATA_DIR` in the blueprint) on a plan that allows it:
+Render’s free web service disk is ephemeral. Set `DATABASE_URL` to a Neon Postgres connection string so reports and bans survive sleep and restarts. A persistent disk is the alternative on a plan that allows it, mounted at `/var/data` (the `DATA_DIR` in the blueprint):
 
 ```yaml
 disk:

@@ -324,6 +324,15 @@ button { cursor: pointer; }
 
 .ban-copy { min-width: 0; }
 
+.ban-kind {
+  margin: 0 0 0.2rem;
+  font-size: 0.78rem;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--accent);
+}
+
 .btn {
   border: 1px solid var(--line);
   background: var(--bg-raised);

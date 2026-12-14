@@ -5,7 +5,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { emailText } from "../src/email.ts";
 import { renderAdmin } from "../src/html.ts";
-import type { ReportRecord } from "../src/protocol.ts";
+import { PERMANENT_BAN_MS, type ReportRecord } from "../src/protocol.ts";
 import { Store } from "../src/store.ts";
 import { cookieHeader, Sock, startTestServer } from "./support.ts";
 
@@ -81,7 +81,29 @@ test("admin labels the offender IP on the report and the active ban", () => {
   assert.match(html, new RegExp(`IP hash: <code>${"f".repeat(64)}</code>`));
   assert.match(html, /Lift ban for 198\.51\.100\.77&lt;img&gt;/);
   assert.match(html, /name="ip" value="198\.51\.100\.77&lt;img&gt;"/);
+  assert.match(html, /class="ban-kind">24h</);
+  assert.match(html, /24h ban until /);
+  assert.match(html, />Ban 24h</);
+  assert.match(html, />Ban permanently</);
   assert.doesNotMatch(html, /<img>/);
+
+  const permanent = renderAdmin({
+    reports: [report({ reportedIp: "203.0.113.8" })],
+    bans: [{
+      ip: "203.0.113.8",
+      ipHash: "a".repeat(64),
+      until: "2029-08-30T05:04:00.000Z",
+      createdAt: "2026-12-13T05:04:00.000Z",
+      reportId: "22222222-2222-4222-8222-222222222222",
+      permanent: true,
+    }],
+    notice: "That IP is banned permanently.",
+  });
+  assert.match(permanent, /class="ban-kind">Permanent</);
+  assert.match(permanent, /Permanent ban until /);
+  assert.match(permanent, /That IP is banned permanently/);
+  assert.match(permanent, /until 2029-08-30 05:04 UTC/);
+  assert.match(permanent, /Lift ban for 203\.0\.113\.8/);
 });
 
 test("the client inserts chat text as text, not HTML", async () => {
@@ -412,6 +434,7 @@ test("reports, emails, and active bans show the offender IP from X-Forwarded-For
     const bannedHtml = await bannedPage.text();
     assert.equal((bannedHtml.match(/Offender IP:/g) ?? []).length, 2);
     assert.match(bannedHtml, /Lift ban for 198\.51\.100\.77/);
+    assert.match(bannedHtml, /class="ban-kind">24h</);
     assert.match(bannedHtml, /IP hash: <code>[0-9a-f]{64}<\/code>/);
 
     const blocked = new Sock(server.wsUrl, { "x-forwarded-for": "198.51.100.77" });
@@ -445,6 +468,53 @@ test("reports, emails, and active bans show the offender IP from X-Forwarded-For
     for (const socket of sockets) {
       if (socket.ws.readyState === socket.ws.OPEN) socket.close();
     }
+    await server.close();
+  }
+});
+
+test("a permanent ban is a 999-day ban labeled Permanent", async () => {
+  const server = await startTestServer({ password: "test-admin-password" });
+  try {
+    const form = await fetch(`${server.url}/admin/login`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: "password=test-admin-password",
+      redirect: "manual",
+    });
+    const cookie = cookieHeader(form);
+    const saved = await server.app.store.addReport({
+      reporterCountry: "US",
+      reporterCountryName: "United States",
+      reportedCountry: "MX",
+      reportedCountryName: "Mexico",
+      reason: "harassment",
+      note: "keep them out",
+      transcript: [],
+      reporterIpHash: "a".repeat(64),
+      reportedIpHash: "b".repeat(64),
+      reportedIp: "203.0.113.40",
+    });
+    const banned = await fetch(`${server.url}/admin/reports/${saved.id}/ban-permanent`, {
+      method: "POST",
+      headers: { cookie },
+      redirect: "manual",
+    });
+    assert.equal(banned.status, 303);
+    const location = banned.headers.get("location") ?? "";
+    assert.match(location, /notice=banned_permanent/);
+    const page = await fetch(new URL(location, server.url), { headers: { cookie } });
+    const html = await page.text();
+    assert.match(html, /That IP is banned permanently/);
+    assert.match(html, /class="ban-kind">Permanent</);
+    assert.match(html, /Permanent ban until /);
+    assert.match(html, />Ban 24h</);
+    assert.match(html, />Ban permanently</);
+    const active = server.app.store.listBans()[0];
+    assert.ok(active);
+    assert.equal(active.permanent, true);
+    assert.ok(Date.parse(active.until) - Date.now() > PERMANENT_BAN_MS - 60_000);
+    assert.equal(server.app.store.isBanned("203.0.113.40"), true);
+  } finally {
     await server.close();
   }
 });

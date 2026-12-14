@@ -11,7 +11,7 @@ await build({
   format: "esm",
   outfile: "dist/server.js",
   target: "node22",
-  external: ["ws"],
+  external: ["ws", "@neondatabase/serverless"],
   legalComments: "none",
 });
 

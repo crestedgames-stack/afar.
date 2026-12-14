@@ -622,6 +622,7 @@ function buildPreferredPicker(): HTMLElement {
 }
 
 function begin(country: string) {
+  if (banned) return;
   storageSet(COUNTRY_KEY, country);
   savePreferred(preferred);
   closeCountryPanel();
@@ -1114,9 +1115,12 @@ function connectSocket() {
     }
     onServer(message);
   });
-  socket.addEventListener("close", () => {
+  socket.addEventListener("close", (event) => {
     if (ws === socket) ws = null;
-    if (banned) return;
+    if (banned || event.code === 4003) {
+      showBanned("You can't connect right now. Try again later.");
+      return;
+    }
     if (opened && phase === "chat") {
       phase = "ended";
       endReason = "you";
@@ -1159,14 +1163,14 @@ function send(message: ClientMessage) {
 }
 
 function onServer(message: ServerMessage) {
+  if (message.type === "banned") {
+    showBanned(message.text);
+    return;
+  }
+  if (banned) return;
   if (message.type === "online") {
     onlineCount = message.count;
     if (onlineEl) onlineEl.textContent = `${message.count} online`;
-    return;
-  }
-  if (message.type === "banned") {
-    banned = true;
-    showBanned(message.text);
     return;
   }
   if (message.type === "status") {
@@ -1284,8 +1288,11 @@ function onServer(message: ServerMessage) {
 }
 
 function showBanned(text: string) {
+  banned = true;
+  window.clearTimeout(reconnectTimer);
   closeReport();
   chat = null;
+  document.title = "You can't connect right now · Afar";
   ws?.close();
   const main = el("main", "landing");
   const card = el("div", "card");
