@@ -67,9 +67,27 @@ export type ServerMessage =
       language?: string;
       languageName?: string;
       endReason?: EndReason;
+      /** False when the server translates with DeepL. True when the browser should. */
+      clientTranslate?: boolean;
     }
-  | { type: "chat"; text: string; originalText?: string; translatedText?: string; sourceLanguage?: string }
-  | { type: "icebreaker"; text: string; label: IcebreakerLabel; translatedText?: string; sourceLanguage?: string }
+  | {
+      type: "chat";
+      text: string;
+      originalText?: string;
+      translatedText?: string;
+      sourceLanguage?: string;
+      targetLanguage?: string;
+      clientTranslate?: boolean;
+    }
+  | {
+      type: "icebreaker";
+      text: string;
+      label: IcebreakerLabel;
+      translatedText?: string;
+      sourceLanguage?: string;
+      targetLanguage?: string;
+      clientTranslate?: boolean;
+    }
   | { type: "typing"; active: boolean }
   | { type: "report_received" }
   | { type: "error"; code: string; text: string }

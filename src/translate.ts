@@ -1,76 +1,35 @@
+import {
+  LruCache,
+  needsTranslation,
+  TRANSLATE_CACHE_LIMIT,
+  TRANSLATE_TIMEOUT_MS,
+  type FetchLike,
+  type Translation,
+} from "./mymemory.ts";
 import { normalizeLanguage, type LanguageCode } from "./languages.ts";
 
-export const TRANSLATE_TIMEOUT_MS = 3_500;
-export const TRANSLATE_CACHE_LIMIT = 500;
-
-export interface Translation {
-  text: string;
-  translated: boolean;
-}
-
-export type FetchLike = (input: string | URL, init?: RequestInit) => Promise<Response>;
+export { needsTranslation, TRANSLATE_CACHE_LIMIT, TRANSLATE_TIMEOUT_MS };
+export type { FetchLike, Translation };
 
 export interface Translator {
+  /** When true, the browser translates and the server must not call out. */
+  readonly clientTranslate: boolean;
   translate(text: string, from: string, to: string): Promise<Translation>;
 }
 
 export interface TranslatorOptions {
   deeplApiKey?: string;
-  myMemoryEmail?: string;
   fetchImpl?: FetchLike;
   timeoutMs?: number;
   cacheLimit?: number;
-}
-
-interface MemoryResponse {
-  responseData?: { translatedText?: unknown };
-  quotaFinished?: boolean;
-  responseStatus?: number | string;
-  responseDetails?: unknown;
 }
 
 interface DeepLResponse {
   translations?: { text?: unknown }[];
 }
 
-class LruCache {
-  private readonly entries = new Map<string, string>();
-  private readonly limit: number;
-
-  constructor(limit: number) {
-    this.limit = limit;
-  }
-
-  get(key: string): string | undefined {
-    const value = this.entries.get(key);
-    if (value === undefined) return undefined;
-    this.entries.delete(key);
-    this.entries.set(key, value);
-    return value;
-  }
-
-  set(key: string, value: string) {
-    if (this.entries.has(key)) this.entries.delete(key);
-    this.entries.set(key, value);
-    while (this.entries.size > this.limit) {
-      const oldest = this.entries.keys().next().value;
-      if (oldest === undefined) break;
-      this.entries.delete(oldest);
-    }
-  }
-}
-
-/** Nothing linguistic to translate: blank, punctuation, emoji, or digits only. */
-export function needsTranslation(text: string): boolean {
-  return /[\p{L}]/u.test(text);
-}
-
 function unchanged(text: string): Translation {
   return { text, translated: false };
-}
-
-function myMemoryCode(code: LanguageCode): string {
-  return code === "zh" ? "zh-CN" : code;
 }
 
 function cacheKey(from: string, to: string, text: string): string {
@@ -85,12 +44,24 @@ async function readJson(response: Response): Promise<unknown> {
   }
 }
 
+function warnDeepL(detail: string) {
+  console.warn(`DeepL translation failed: ${detail}`);
+}
+
 export function createTranslator(options: TranslatorOptions = {}): Translator {
+  const deeplKey = options.deeplApiKey?.trim() || "";
+  if (!deeplKey) {
+    return {
+      clientTranslate: true,
+      translate(text: string) {
+        return Promise.resolve(unchanged(text));
+      },
+    };
+  }
+
   const fetchImpl = options.fetchImpl ?? ((input, init) => fetch(input, init));
   const timeoutMs = options.timeoutMs ?? TRANSLATE_TIMEOUT_MS;
   const cache = new LruCache(options.cacheLimit ?? TRANSLATE_CACHE_LIMIT);
-  const deeplKey = options.deeplApiKey?.trim() || "";
-  const email = options.myMemoryEmail?.trim() || "";
 
   async function request(url: string, init?: RequestInit): Promise<Response> {
     const controller = new AbortController();
@@ -115,33 +86,21 @@ export function createTranslator(options: TranslatorOptions = {}): Translator {
         target_lang: to.toUpperCase(),
       }),
     });
-    if (!response.ok) return null;
+    if (!response.ok) {
+      warnDeepL(`HTTP ${response.status}`);
+      return null;
+    }
     const body = await readJson(response) as DeepLResponse | null;
     const translated = body?.translations?.[0]?.text;
-    if (typeof translated !== "string") return null;
-    return translated;
-  }
-
-  async function fromMyMemory(text: string, from: LanguageCode, to: LanguageCode): Promise<string | null> {
-    const params = new URLSearchParams({
-      q: text,
-      langpair: `${myMemoryCode(from)}|${myMemoryCode(to)}`,
-    });
-    if (email) params.set("de", email);
-    const response = await request(`https://api.mymemory.translated.net/get?${params.toString()}`);
-    if (!response.ok) return null;
-    const body = await readJson(response) as MemoryResponse | null;
-    if (!body || body.quotaFinished) return null;
-    const status = Number(body.responseStatus ?? 200);
-    if (Number.isFinite(status) && status >= 400) return null;
-    const translated = body.responseData?.translatedText;
-    if (typeof translated !== "string") return null;
-    if (/MYMEMORY WARNING/i.test(translated)) return null;
-    if (typeof body.responseDetails === "string" && /MYMEMORY WARNING/i.test(body.responseDetails)) return null;
+    if (typeof translated !== "string" || !translated.trim()) {
+      warnDeepL("unexpected response");
+      return null;
+    }
     return translated;
   }
 
   return {
+    clientTranslate: false,
     async translate(text, from, to) {
       const source = normalizeLanguage(from);
       const target = normalizeLanguage(to);
@@ -150,13 +109,13 @@ export function createTranslator(options: TranslatorOptions = {}): Translator {
       const cached = cache.get(key);
       if (cached !== undefined) return { text: cached, translated: true };
       try {
-        const translated = deeplKey
-          ? await fromDeepL(text, source, target)
-          : await fromMyMemory(text, source, target);
-        if (!translated || !translated.trim() || translated === text) return unchanged(text);
+        const translated = await fromDeepL(text, source, target);
+        if (!translated || translated === text) return unchanged(text);
         cache.set(key, translated);
         return { text: translated, translated: true };
-      } catch {
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : "request failed";
+        warnDeepL(detail);
         return unchanged(text);
       }
     },

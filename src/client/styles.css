@@ -533,6 +533,17 @@ button { cursor: pointer; }
 
 .icebreaker .translate-note { margin: 0.55rem auto 0; }
 
+.translating-note {
+  display: block;
+  margin: 0.4rem 0 0;
+  font-size: 0.72rem;
+  font-weight: 500;
+  line-height: 1.35;
+  opacity: 0.72;
+}
+
+.icebreaker .translating-note { margin-top: 0.55rem; }
+
 .typing {
   min-height: 1.25rem;
   margin: 0;

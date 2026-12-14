@@ -83,6 +83,8 @@ export interface MatchmakerOptions {
   random?: () => number;
   questionCooldownMs?: number;
   translate?: (text: string, from: string, to: string) => Promise<{ text: string; translated: boolean }>;
+  /** Relay source and target languages so the browser can call MyMemory. */
+  clientTranslate?: boolean;
 }
 
 const BANNED_TEXT = "You can't connect right now. Try again later.";
@@ -115,6 +117,7 @@ export class Matchmaker {
   private readonly random: () => number;
   private readonly questionCooldownMs: number;
   private readonly translate?: (text: string, from: string, to: string) => Promise<{ text: string; translated: boolean }>;
+  private readonly clientTranslate: boolean;
 
   constructor(options: MatchmakerOptions = {}) {
     this.now = options.now ?? (() => Date.now());
@@ -127,6 +130,7 @@ export class Matchmaker {
     this.random = options.random ?? Math.random;
     this.questionCooldownMs = options.questionCooldownMs ?? QUESTION_COOLDOWN_MS;
     this.translate = options.translate;
+    this.clientTranslate = options.clientTranslate === true;
   }
 
   connect(input: ConnectInput, send: (message: ServerMessage) => void): { banned: boolean } {
@@ -233,7 +237,7 @@ export class Matchmaker {
     if (!user || user.session) return;
     this.dequeue(user);
     user.held = null;
-    this.emit(user, { type: "status", state: "idle" });
+    this.emit(user, { type: "status", state: "idle", clientTranslate: this.clientTranslate });
   }
 
   next(id: string) {
@@ -286,6 +290,14 @@ export class Matchmaker {
     const toLang = session.languages[partner.id] ?? "en";
     const body = cleaned.text;
     const partnerId = partner.id;
+    if (this.clientTranslate) {
+      this.recordChat(session, user.id, partnerId, body, undefined, {
+        sourceLanguage: fromLang,
+        targetLanguage: toLang,
+        clientTranslate: session.autoTranslate[partnerId] !== false && fromLang !== toLang,
+      });
+      return;
+    }
     if (!this.translate || fromLang === toLang || session.autoTranslate[partnerId] === false) {
       this.recordChat(session, user.id, partnerId, body);
       return;
@@ -625,6 +637,7 @@ export class Matchmaker {
     this.emit(user, {
       type: "status",
       state,
+      clientTranslate: this.clientTranslate,
       ...(country ? { country, countryName: countryName(country) } : {}),
       ...(language ? { language, languageName: languageName(language) } : {}),
       endReason,
@@ -651,6 +664,7 @@ export class Matchmaker {
     partnerId: string,
     text: string,
     translation?: DeliveredTranslation,
+    relay?: { sourceLanguage: string; targetLanguage: string; clientTranslate: boolean },
   ) {
     const translations: Record<string, DeliveredTranslation> = {};
     if (translation) translations[partnerId] = translation;
@@ -674,6 +688,17 @@ export class Matchmaker {
       });
       return;
     }
+    if (relay) {
+      this.emit(partner, {
+        type: "chat",
+        text,
+        originalText: text,
+        sourceLanguage: relay.sourceLanguage,
+        targetLanguage: relay.targetLanguage,
+        clientTranslate: relay.clientTranslate,
+      });
+      return;
+    }
     this.emit(partner, { type: "chat", text });
   }
 
@@ -683,6 +708,10 @@ export class Matchmaker {
     session.lastQuestion = picked.text;
     session.questionReadyAt = this.now() + this.questionCooldownMs;
     const text = picked.text;
+    if (this.clientTranslate) {
+      this.publishIcebreaker(session, text, label, new Map());
+      return;
+    }
     const groups = new Map<string, string[]>();
     if (this.translate) {
       for (const id of [session.a, session.b]) {
@@ -738,9 +767,23 @@ export class Matchmaker {
       const user = this.users.get(id);
       if (!user || user.session?.id !== session.id) continue;
       const translation = translations.get(id);
-      this.emit(user, translation
-        ? { type: "icebreaker", text, label, translatedText: translation.text, sourceLanguage: "en" }
-        : { type: "icebreaker", text, label });
+      if (translation) {
+        this.emit(user, { type: "icebreaker", text, label, translatedText: translation.text, sourceLanguage: "en" });
+        continue;
+      }
+      if (this.clientTranslate) {
+        const language = session.languages[id] ?? "en";
+        this.emit(user, {
+          type: "icebreaker",
+          text,
+          label,
+          sourceLanguage: "en",
+          targetLanguage: language,
+          clientTranslate: language !== "en" && session.autoTranslate[id] !== false,
+        });
+        continue;
+      }
+      this.emit(user, { type: "icebreaker", text, label });
     }
   }
 

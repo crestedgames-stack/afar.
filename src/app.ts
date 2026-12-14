@@ -9,6 +9,7 @@ import { Matchmaker } from "./matchmaker.ts";
 import { clientIp } from "./net.ts";
 import type { ServerMessage } from "./protocol.ts";
 import { Store } from "./store.ts";
+import { MYMEMORY_ORIGIN } from "./mymemory.ts";
 import { createTranslator, type Translator } from "./translate.ts";
 
 export interface CreateAppOptions {
@@ -113,7 +114,7 @@ function applySecurity(res: ServerResponse) {
   res.setHeader("X-Frame-Options", "DENY");
   res.setHeader(
     "Content-Security-Policy",
-    "default-src 'self'; style-src 'self'; script-src 'self'; connect-src 'self'; img-src 'self'; font-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+    `default-src 'self'; style-src 'self'; script-src 'self'; connect-src 'self' ${MYMEMORY_ORIGIN}; img-src 'self'; font-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`,
   );
 }
 
@@ -146,12 +147,12 @@ export async function createApp(options: CreateAppOptions): Promise<RunningApp> 
 
   const translator = options.translator ?? createTranslator({
     deeplApiKey: options.env?.DEEPL_API_KEY,
-    myMemoryEmail: options.env?.MYMEMORY_EMAIL,
   });
   const matchmaker = new Matchmaker({
     now,
     isBanned: (ip) => store.isBanned(ip, now()),
-    translate: (text, from, to) => translator.translate(text, from, to),
+    clientTranslate: translator.clientTranslate,
+    translate: translator.clientTranslate ? undefined : (text, from, to) => translator.translate(text, from, to),
     onReport: async (input) => {
       const saved = await store.addReport(input, new Date(now()));
       void mailer.send(saved).then((result) => {

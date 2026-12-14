@@ -31,6 +31,12 @@ Open http://localhost:8080. Put a long value in `ADMIN_PASSWORD` before using `/
 
 Messages are plain text, capped at 500 characters. Each connection can send 8 messages every 10 seconds. Reports are limited per IP as well.
 
+## Translation
+
+Each person picks a language, or Afar uses the language already set in the browser. When the two languages differ, incoming messages are translated and the original stays available under Show original. Icebreaker questions are translated when your language is not English.
+
+With no API key, that request runs in the visitor's browser through MyMemory, so each person uses their own connection. The original text shows immediately. If the request fails or takes more than a few seconds, it stays as written. Set `DEEPL_API_KEY` to translate on the server with DeepL Free instead. The browser does not call MyMemory in that case. A DeepL failure is logged on the server and the original text is delivered.
+
 ## Reports
 
 During a chat, and while the transcript is still on screen after the other person leaves, Report asks for a reason and an optional note. The report stores:
@@ -79,6 +85,7 @@ A failed send is logged and does not discard the saved report.
 | `ADMIN_PASSWORD` | Required to open `/admin` |
 | `TRUST_PROXY` | Set to `1` behind Render, Fly, or another reverse proxy so bans use the visitor IP |
 | `IP_HASH_SALT` | Optional stable salt for IP hashes |
+| `DEEPL_API_KEY` | Optional. When set, the server translates with DeepL Free. When unset, each browser translates with MyMemory |
 
 `GET /health` returns `{ "ok": true, "connections": N }`. The process closes open sockets on SIGTERM and SIGINT.
 
