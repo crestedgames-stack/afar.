@@ -15,6 +15,7 @@ function harness(options?: {
   random?: () => number;
   questionCooldownMs?: number;
   translate?: (text: string, from: string, to: string) => Promise<{ text: string; translated: boolean }>;
+  clientTranslate?: boolean;
 }) {
   const logs = new Map<string, ServerMessage[]>();
   const mm = new Matchmaker({
@@ -26,6 +27,7 @@ function harness(options?: {
     random: options?.random,
     questionCooldownMs: options?.questionCooldownMs,
     translate: options?.translate,
+    clientTranslate: options?.clientTranslate,
   });
   function add(id: string, ip = `203.0.113.${id.length + 10}`) {
     logs.set(id, []);
@@ -599,5 +601,98 @@ test("translations are delivered to the other language and reports keep both tex
   assert.equal(report.transcript.some((line) => line.from === "reporter" && line.text === "hello" && line.translatedText === "es:hello" && line.targetLanguage === "es"), true);
   assert.equal(report.transcript.some((line) => line.from === "stranger" && line.text === "hola" && line.translatedText === "en:hola"), true);
   assert.equal(report.transcript.some((line) => line.text === "plain" && line.translatedText), false);
+  mm.close();
+});
+
+test("client translation relays both languages and does not call the server translator", () => {
+  let calls = 0;
+  const { mm, logs, add } = harness({
+    questionCooldownMs: 0,
+    random: () => 0,
+    clientTranslate: true,
+    translate: async () => {
+      calls += 1;
+      return { text: "should-not-run", translated: true };
+    },
+  });
+  add("a");
+  add("b");
+  mm.join("a", "US", [], "en", true);
+  mm.join("b", "MX", [], "es", true);
+  const statusB = logs.get("b")?.find((message) => message.type === "status" && message.state === "connected");
+  assert.ok(statusB && statusB.type === "status" && statusB.clientTranslate === true);
+
+  const openingA = logs.get("a")?.find((message) => message.type === "icebreaker");
+  const openingB = logs.get("b")?.find((message) => message.type === "icebreaker");
+  assert.ok(openingA && openingA.type === "icebreaker");
+  assert.ok(openingB && openingB.type === "icebreaker");
+  assert.equal(openingA.text, QUESTIONS[0]);
+  assert.equal(openingB.text, QUESTIONS[0]);
+  assert.equal(openingA.translatedText, undefined);
+  assert.equal(openingA.clientTranslate, false);
+  assert.equal(openingA.sourceLanguage, "en");
+  assert.equal(openingA.targetLanguage, "en");
+  assert.equal(openingB.translatedText, undefined);
+  assert.equal(openingB.clientTranslate, true);
+  assert.equal(openingB.sourceLanguage, "en");
+  assert.equal(openingB.targetLanguage, "es");
+
+  mm.message("a", "hello");
+  const toSpanish = logs.get("b")?.find((message) => message.type === "chat");
+  assert.ok(toSpanish && toSpanish.type === "chat");
+  assert.equal(toSpanish.text, "hello");
+  assert.equal(toSpanish.originalText, "hello");
+  assert.equal(toSpanish.translatedText, undefined);
+  assert.equal(toSpanish.sourceLanguage, "en");
+  assert.equal(toSpanish.targetLanguage, "es");
+  assert.equal(toSpanish.clientTranslate, true);
+
+  mm.message("b", "hola");
+  const toEnglish = logs.get("a")?.find((message) => message.type === "chat");
+  assert.ok(toEnglish && toEnglish.type === "chat");
+  assert.equal(toEnglish.sourceLanguage, "es");
+  assert.equal(toEnglish.targetLanguage, "en");
+  assert.equal(toEnglish.clientTranslate, true);
+  assert.equal(toEnglish.translatedText, undefined);
+
+  mm.setAutoTranslate("b", false);
+  mm.nextQuestion("a");
+  const quiet = logs.get("b")?.filter((message) => message.type === "icebreaker").at(-1);
+  assert.ok(quiet && quiet.type === "icebreaker");
+  assert.equal(quiet.clientTranslate, false);
+  assert.equal(quiet.sourceLanguage, "en");
+  assert.equal(quiet.targetLanguage, "es");
+  mm.message("a", "plain");
+  const plain = logs.get("b")?.filter((message) => message.type === "chat").at(-1);
+  assert.ok(plain && plain.type === "chat");
+  assert.equal(plain.text, "plain");
+  assert.equal(plain.clientTranslate, false);
+  assert.equal(plain.sourceLanguage, "en");
+  assert.equal(plain.targetLanguage, "es");
+  assert.equal(plain.translatedText, undefined);
+  assert.equal(calls, 0);
+  mm.close();
+});
+
+test("people who share a language still receive the English icebreaker for the browser", () => {
+  const { mm, logs, add } = harness({ random: () => 0, clientTranslate: true });
+  add("a");
+  add("b");
+  mm.join("a", "MX", [], "es", true);
+  mm.join("b", "ES", [], "es", true);
+  const openingA = logs.get("a")?.find((message) => message.type === "icebreaker");
+  const openingB = logs.get("b")?.find((message) => message.type === "icebreaker");
+  assert.ok(openingA && openingA.type === "icebreaker" && openingA.clientTranslate === true);
+  assert.ok(openingB && openingB.type === "icebreaker" && openingB.targetLanguage === "es");
+  assert.equal(openingA.text, openingB.text);
+  assert.equal(openingA.translatedText, undefined);
+  mm.message("a", "hola");
+  const echoed = logs.get("b")?.find((message) => message.type === "chat");
+  assert.ok(echoed && echoed.type === "chat");
+  assert.equal(echoed.text, "hola");
+  assert.equal(echoed.clientTranslate, false);
+  assert.equal(echoed.sourceLanguage, "es");
+  assert.equal(echoed.targetLanguage, "es");
+  assert.equal(echoed.translatedText, undefined);
   mm.close();
 });

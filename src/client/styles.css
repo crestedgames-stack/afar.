@@ -324,6 +324,15 @@ button { cursor: pointer; }
 
 .ban-copy { min-width: 0; }
 
+.ban-kind {
+  margin: 0 0 0.2rem;
+  font-size: 0.78rem;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--accent);
+}
+
 .btn {
   border: 1px solid var(--line);
   background: var(--bg-raised);
@@ -532,6 +541,17 @@ button { cursor: pointer; }
 }
 
 .icebreaker .translate-note { margin: 0.55rem auto 0; }
+
+.translating-note {
+  display: block;
+  margin: 0.4rem 0 0;
+  font-size: 0.72rem;
+  font-weight: 500;
+  line-height: 1.35;
+  opacity: 0.72;
+}
+
+.icebreaker .translating-note { margin-top: 0.55rem; }
 
 .typing {
   min-height: 1.25rem;

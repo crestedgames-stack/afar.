@@ -1,5 +1,6 @@
 import { COUNTRIES, countryMatches, countryName, flagEmoji, normalizeCountryCodes } from "../countries.ts";
 import { LANGUAGES, connectionLabel, languageName, matchLanguage } from "../languages.ts";
+import { createMyMemoryTranslator, shouldClientTranslate } from "../mymemory.ts";
 import {
   MESSAGE_MAX,
   NOTE_MAX,
@@ -24,7 +25,10 @@ interface ChatLine {
   label?: string;
   translatedText?: string;
   sourceLanguage?: string;
+  targetLanguage?: string;
   showOriginal?: boolean;
+  translating?: boolean;
+  node?: HTMLElement;
 }
 
 interface ChatUi {
@@ -53,6 +57,9 @@ let selected = loadCountry();
 let preferred = loadPreferred();
 let selectedLanguage = loadLanguage();
 let autoTranslate = true;
+let clientTranslateMode: boolean | null = null;
+let chatEpoch = 0;
+const browserTranslator = createMyMemoryTranslator();
 let partnerLanguage = "";
 let partnerLanguageName = "";
 let questionCooldown = false;
@@ -203,6 +210,7 @@ function cycleTheme() {
 }
 
 function showLanding() {
+  chatEpoch += 1;
   phase = "landing";
   chat = null;
   partnerLanguage = "";
@@ -614,11 +622,13 @@ function buildPreferredPicker(): HTMLElement {
 }
 
 function begin(country: string) {
+  if (banned) return;
   storageSet(COUNTRY_KEY, country);
   savePreferred(preferred);
   closeCountryPanel();
   closePreferredPanel();
   phase = "searching";
+  chatEpoch += 1;
   lines = [];
   reportSent = false;
   canReport = false;
@@ -631,7 +641,11 @@ function ensureChat() {
   if (chat) return;
   chat = buildChat();
   view.replaceChildren(chat.root);
-  for (const line of lines) chat.messages.append(renderLine(line));
+  for (const line of lines) {
+    const node = renderLine(line);
+    line.node = node;
+    chat.messages.append(node);
+  }
   paintThemeButtons();
 }
 
@@ -846,16 +860,69 @@ function headerText(): string {
   return "Stranger disconnected";
 }
 
+function clearLines() {
+  chatEpoch += 1;
+  lines = [];
+  chat?.messages.replaceChildren();
+}
+
 function addLine(line: ChatLine) {
   lines.push(line);
   if (!chat) return;
-  chat.messages.append(renderLine(line));
+  const node = renderLine(line);
+  line.node = node;
+  chat.messages.append(node);
   chat.messages.scrollTop = chat.messages.scrollHeight;
 }
 
-function clearLines() {
-  lines = [];
-  chat?.messages.replaceChildren();
+function repaint(line: ChatLine) {
+  if (!chat || !line.node?.isConnected) return;
+  const box = chat.messages;
+  const stick = box.scrollHeight - box.scrollTop - box.clientHeight < 48;
+  const node = renderLine(line);
+  line.node.replaceWith(node);
+  line.node = node;
+  if (stick) box.scrollTop = box.scrollHeight;
+}
+
+function browserShouldTranslate(requested: boolean, line: ChatLine): boolean {
+  if (clientTranslateMode === false || !requested) return false;
+  return shouldClientTranslate({
+    clientTranslate: true,
+    autoTranslate,
+    text: line.text,
+    from: line.sourceLanguage,
+    to: line.targetLanguage,
+    translatedText: line.translatedText,
+  });
+}
+
+function presentIncoming(line: ChatLine, requested: boolean) {
+  const generation = chatEpoch;
+  if (browserShouldTranslate(requested, line)) {
+    line.translating = true;
+    void browserTranslator.translate(line.text, line.sourceLanguage ?? "", line.targetLanguage ?? "")
+      .then((result) => {
+        if (generation !== chatEpoch || !lines.includes(line)) return;
+        line.translating = false;
+        if (autoTranslate && clientTranslateMode !== false && result.translated && result.text !== line.text) {
+          line.translatedText = result.text;
+        }
+        repaint(line);
+      })
+      .catch(() => {
+        if (generation !== chatEpoch || !lines.includes(line)) return;
+        line.translating = false;
+        repaint(line);
+      });
+  }
+  addLine(line);
+}
+
+function translatingNote(): HTMLParagraphElement {
+  const note = el("p", "translating-note");
+  note.textContent = "translating…";
+  return note;
 }
 
 function renderLine(line: ChatLine): HTMLElement {
@@ -875,9 +942,15 @@ function renderLine(line: ChatLine): HTMLElement {
     prompt.dir = "auto";
     const translated = Boolean(line.translatedText && line.translatedText !== line.text);
     const showTranslation = translated && line.showOriginal !== true;
+    const pending = line.translating === true && !translated;
     prompt.textContent = showTranslation ? line.translatedText ?? line.text : line.text;
     node.append(kicker, prompt);
-    if (translated) node.append(translationToggle(line, node));
+    if (pending) {
+      node.setAttribute("aria-busy", "true");
+      node.append(translatingNote());
+    } else if (translated) {
+      node.append(translationToggle(line));
+    }
     return node;
   }
   const row = el("div", `row ${line.from}`);
@@ -886,19 +959,26 @@ function renderLine(line: ChatLine): HTMLElement {
   bubble.dir = "auto";
   const translated = line.from === "stranger" && Boolean(line.translatedText && line.translatedText !== line.text);
   const showTranslation = translated && line.showOriginal !== true;
-  if (!translated) {
+  const pending = line.from === "stranger" && line.translating === true && !translated;
+  if (!translated && !pending) {
     bubble.textContent = line.text;
   } else {
     const body = el("p", "bubble-text");
     body.dir = "auto";
     body.textContent = showTranslation ? line.translatedText ?? line.text : line.text;
-    bubble.append(body, translationToggle(line, row));
+    bubble.append(body);
+    if (pending) {
+      bubble.setAttribute("aria-busy", "true");
+      bubble.append(translatingNote());
+    } else {
+      bubble.append(translationToggle(line));
+    }
   }
   row.append(bubble);
   return row;
 }
 
-function translationToggle(line: ChatLine, node: HTMLElement): HTMLButtonElement {
+function translationToggle(line: ChatLine): HTMLButtonElement {
   const showingTranslation = Boolean(line.translatedText) && line.showOriginal !== true;
   const name = languageName(line.sourceLanguage ?? "");
   const from = name || "another language";
@@ -909,7 +989,7 @@ function translationToggle(line: ChatLine, node: HTMLElement): HTMLButtonElement
   control.dataset.testid = "translation-toggle";
   control.addEventListener("click", () => {
     line.showOriginal = showingTranslation;
-    node.replaceWith(renderLine(line));
+    repaint(line);
   });
   return control;
 }
@@ -1035,9 +1115,12 @@ function connectSocket() {
     }
     onServer(message);
   });
-  socket.addEventListener("close", () => {
+  socket.addEventListener("close", (event) => {
     if (ws === socket) ws = null;
-    if (banned) return;
+    if (banned || event.code === 4003) {
+      showBanned("You can't connect right now. Try again later.");
+      return;
+    }
     if (opened && phase === "chat") {
       phase = "ended";
       endReason = "you";
@@ -1080,17 +1163,18 @@ function send(message: ClientMessage) {
 }
 
 function onServer(message: ServerMessage) {
+  if (message.type === "banned") {
+    showBanned(message.text);
+    return;
+  }
+  if (banned) return;
   if (message.type === "online") {
     onlineCount = message.count;
     if (onlineEl) onlineEl.textContent = `${message.count} online`;
     return;
   }
-  if (message.type === "banned") {
-    banned = true;
-    showBanned(message.text);
-    return;
-  }
   if (message.type === "status") {
+    if (typeof message.clientTranslate === "boolean") clientTranslateMode = message.clientTranslate;
     if (message.state === "connected" && message.countryName) countryLabel = message.countryName;
     if (message.state === "idle") {
       showLanding();
@@ -1150,24 +1234,26 @@ function onServer(message: ServerMessage) {
     ensureChat();
     const original = message.originalText ?? message.text;
     const translated = message.translatedText && message.translatedText !== original ? message.translatedText : undefined;
-    addLine({
+    presentIncoming({
       from: "stranger",
       text: original,
       translatedText: translated,
       sourceLanguage: message.sourceLanguage,
-    });
+      targetLanguage: message.targetLanguage,
+    }, message.clientTranslate === true);
     return;
   }
   if (message.type === "icebreaker") {
     ensureChat();
     const translated = message.translatedText && message.translatedText !== message.text ? message.translatedText : undefined;
-    addLine({
+    presentIncoming({
       from: "icebreaker",
       text: message.text,
       label: message.label,
       translatedText: translated,
       sourceLanguage: message.sourceLanguage ?? "en",
-    });
+      targetLanguage: message.targetLanguage,
+    }, message.clientTranslate === true);
     armQuestionCooldown();
     return;
   }
@@ -1202,8 +1288,11 @@ function onServer(message: ServerMessage) {
 }
 
 function showBanned(text: string) {
+  banned = true;
+  window.clearTimeout(reconnectTimer);
   closeReport();
   chat = null;
+  document.title = "You can't connect right now · Afar";
   ws?.close();
   const main = el("main", "landing");
   const card = el("div", "card");

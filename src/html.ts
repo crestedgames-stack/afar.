@@ -1,6 +1,6 @@
 import { languageName } from "./languages.ts";
 import { reasonLabel, transcriptSpeaker, type ReportRecord } from "./protocol.ts";
-import type { BanRecord } from "./store.ts";
+import { banTypeLabel, type BanRecord } from "./store.ts";
 
 export function escapeHtml(value: string): string {
   return value.replace(/[&<>"']/g, (char) => {
@@ -29,6 +29,7 @@ const NOTICES: Record<string, string> = {
   resolved: "Report marked resolved.",
   deleted: "Report deleted.",
   banned: "That IP is banned for 24 hours.",
+  banned_permanent: "That IP is banned permanently.",
   lifted: "Ban removed.",
 };
 
@@ -111,6 +112,7 @@ export function renderAdmin(input: {
         <ul>
           ${input.bans.map((ban) => `<li>
             <div class="ban-copy">
+              <p class="ban-kind">${banTypeLabel(ban)}</p>
               <p class="offender-ip">Offender IP: <code>${escapeHtml(ban.ip)}</code></p>
               <p class="quiet hash-line">IP hash: <code>${escapeHtml(ban.ipHash)}</code></p>
               <p class="quiet">until ${escapeHtml(formatUtc(ban.until))}</p>
@@ -126,7 +128,9 @@ export function renderAdmin(input: {
     ? `<p class="quiet">No reports yet.</p>`
     : input.reports.map((report) => {
         const ban = input.bans.find((item) => item.ip === report.reportedIp);
-        const banNote = ban ? `<p class="quiet">Banned until ${escapeHtml(formatUtc(ban.until))}.</p>` : "";
+        const banNote = ban
+          ? `<p class="quiet">${banTypeLabel(ban) === "Permanent" ? "Permanent" : "24h"} ban until ${escapeHtml(formatUtc(ban.until))}.</p>`
+          : "";
         const resolve = report.status === "open"
           ? `<form method="post" action="/admin/reports/${escapeHtml(report.id)}/resolve"><button class="btn ghost" type="submit">Mark resolved</button></form>`
           : "";
@@ -148,7 +152,8 @@ export function renderAdmin(input: {
           </details>
           <div class="admin-actions">
             ${resolve}
-            <form method="post" action="/admin/reports/${escapeHtml(report.id)}/ban"><button class="btn ghost" type="submit">Ban IP 24h</button></form>
+            <form method="post" action="/admin/reports/${escapeHtml(report.id)}/ban"><button class="btn ghost" type="submit">Ban 24h</button></form>
+            <form method="post" action="/admin/reports/${escapeHtml(report.id)}/ban-permanent"><button class="btn ghost" type="submit">Ban permanently</button></form>
             <form method="post" action="/admin/reports/${escapeHtml(report.id)}/delete"><button class="btn danger" type="submit">Delete</button></form>
           </div>
         </article>`;

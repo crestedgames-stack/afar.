@@ -5,6 +5,7 @@ export const RATE_WINDOW_MS = 10_000;
 export const TYPING_IDLE_MS = 3_000;
 export const REPORTS_PER_HOUR = 8;
 export const BAN_MS = 24 * 60 * 60 * 1000;
+export const PERMANENT_BAN_MS = 999 * 24 * 60 * 60 * 1000;
 export const TRANSCRIPT_MAX = 200;
 export const QUESTION_COOLDOWN_MS = 3_000;
 
@@ -67,9 +68,27 @@ export type ServerMessage =
       language?: string;
       languageName?: string;
       endReason?: EndReason;
+      /** False when the server translates with DeepL. True when the browser should. */
+      clientTranslate?: boolean;
     }
-  | { type: "chat"; text: string; originalText?: string; translatedText?: string; sourceLanguage?: string }
-  | { type: "icebreaker"; text: string; label: IcebreakerLabel; translatedText?: string; sourceLanguage?: string }
+  | {
+      type: "chat";
+      text: string;
+      originalText?: string;
+      translatedText?: string;
+      sourceLanguage?: string;
+      targetLanguage?: string;
+      clientTranslate?: boolean;
+    }
+  | {
+      type: "icebreaker";
+      text: string;
+      label: IcebreakerLabel;
+      translatedText?: string;
+      sourceLanguage?: string;
+      targetLanguage?: string;
+      clientTranslate?: boolean;
+    }
   | { type: "typing"; active: boolean }
   | { type: "report_received" }
   | { type: "error"; code: string; text: string }

@@ -16,6 +16,7 @@
     "e2e": "npm run build && node e2e/flow.mjs"
   },
   "dependencies": {
+    "@neondatabase/serverless": "^1.2.2",
     "ws": "^8.18.3"
   },
   "devDependencies": {

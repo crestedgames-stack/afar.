@@ -8,7 +8,8 @@ import { renderAdmin, renderDisabled, renderLogin, noticeFromQuery } from "./htm
 import { Matchmaker } from "./matchmaker.ts";
 import { clientIp } from "./net.ts";
 import type { ServerMessage } from "./protocol.ts";
-import { Store } from "./store.ts";
+import { openStore, type ReportStore, type StorageKind } from "./store.ts";
+import { MYMEMORY_ORIGIN } from "./mymemory.ts";
 import { createTranslator, type Translator } from "./translate.ts";
 
 export interface CreateAppOptions {
@@ -24,7 +25,8 @@ export interface CreateAppOptions {
 
 export interface RunningApp {
   server: ReturnType<typeof createServer>;
-  store: Store;
+  store: ReportStore;
+  storage: StorageKind;
   close: () => Promise<void>;
 }
 
@@ -113,7 +115,7 @@ function applySecurity(res: ServerResponse) {
   res.setHeader("X-Frame-Options", "DENY");
   res.setHeader(
     "Content-Security-Policy",
-    "default-src 'self'; style-src 'self'; script-src 'self'; connect-src 'self'; img-src 'self'; font-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+    `default-src 'self'; style-src 'self'; script-src 'self'; connect-src 'self' ${MYMEMORY_ORIGIN}; img-src 'self'; font-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`,
   );
 }
 
@@ -137,8 +139,12 @@ export async function createApp(options: CreateAppOptions): Promise<RunningApp> 
   const adminPassword = options.adminPassword?.trim() || undefined;
   const trustProxy = options.trustProxy ?? false;
   const mailer = options.mailer ?? createMailer(options.env ?? {});
-  const store = new Store(options.dataDir, options.env?.IP_HASH_SALT);
-  await store.init();
+  const opened = await openStore({
+    dataDir: options.dataDir,
+    salt: options.env?.IP_HASH_SALT,
+    databaseUrl: options.env?.DATABASE_URL,
+  });
+  const store = opened.store;
   const now = options.now ?? (() => Date.now());
   const sessions = new Map<string, number>();
   const loginFails = new Map<string, { count: number; resetAt: number }>();
@@ -146,12 +152,12 @@ export async function createApp(options: CreateAppOptions): Promise<RunningApp> 
 
   const translator = options.translator ?? createTranslator({
     deeplApiKey: options.env?.DEEPL_API_KEY,
-    myMemoryEmail: options.env?.MYMEMORY_EMAIL,
   });
   const matchmaker = new Matchmaker({
     now,
     isBanned: (ip) => store.isBanned(ip, now()),
-    translate: (text, from, to) => translator.translate(text, from, to),
+    clientTranslate: translator.clientTranslate,
+    translate: translator.clientTranslate ? undefined : (text, from, to) => translator.translate(text, from, to),
     onReport: async (input) => {
       const saved = await store.addReport(input, new Date(now()));
       void mailer.send(saved).then((result) => {
@@ -361,8 +367,8 @@ export async function createApp(options: CreateAppOptions): Promise<RunningApp> 
       redirect(res, "/admin/login");
       return;
     }
-    const apiAction = pathname.match(/^\/admin\/api\/reports\/([0-9a-f-]{36})\/(resolve|ban|delete)$/i);
-    const formAction = pathname.match(/^\/admin\/reports\/([0-9a-f-]{36})\/(resolve|ban|delete)$/i);
+    const apiAction = pathname.match(/^\/admin\/api\/reports\/([0-9a-f-]{36})\/(resolve|ban-permanent|ban|delete)$/i);
+    const formAction = pathname.match(/^\/admin\/reports\/([0-9a-f-]{36})\/(resolve|ban-permanent|ban|delete)$/i);
     if ((pathname === "/admin/api/reports" || apiAction || pathname === "/admin/api/bans/lift") && (req.method === "GET" || req.method === "POST" || req.method === "DELETE")) {
       if (!requireAdmin(req, res, true)) return;
       if (pathname === "/admin/api/reports" && req.method === "GET") {
@@ -398,7 +404,7 @@ export async function createApp(options: CreateAppOptions): Promise<RunningApp> 
           sendJson(res, deleted ? 200 : 404, { ok: deleted });
           return;
         }
-        const ban = await store.banReportedIp(id, now());
+        const ban = await store.banReportedIp(id, now(), action === "ban-permanent" ? "permanent" : "day");
         if (!ban) {
           sendJson(res, 404, { error: "not_found" });
           return;
@@ -440,9 +446,10 @@ export async function createApp(options: CreateAppOptions): Promise<RunningApp> 
         redirect(res, "/admin?notice=deleted");
         return;
       }
-      const ban = await store.banReportedIp(id, now());
+      const permanent = action === "ban-permanent";
+      const ban = await store.banReportedIp(id, now(), permanent ? "permanent" : "day");
       if (ban) kickIp(ban.ip);
-      redirect(res, "/admin?notice=banned");
+      redirect(res, permanent ? "/admin?notice=banned_permanent" : "/admin?notice=banned");
       return;
     }
     if (req.method === "GET" || req.method === "HEAD") {
@@ -540,6 +547,7 @@ export async function createApp(options: CreateAppOptions): Promise<RunningApp> 
   return {
     server,
     store,
+    storage: opened.kind,
     async close() {
       if (closed) return;
       closed = true;
