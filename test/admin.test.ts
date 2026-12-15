@@ -108,11 +108,12 @@ test("admin labels the offender IP on the report and the active ban", () => {
 
 test("the client inserts chat text as text, not HTML", async () => {
   const source = await readFile(path.join(root, "src/client/main.ts"), "utf8");
+  const copy = await readFile(path.join(root, "src/i18n.ts"), "utf8");
   assert.equal(/\binnerHTML\b/.test(source), false);
   assert.equal(/\bouterHTML\b/.test(source), false);
   assert.equal(/\binsertAdjacentHTML\b/.test(source), false);
   assert.equal(/\bdocument\.write\b/.test(source), false);
-  assert.match(source, /Be respectful · No harassment or explicit content/);
+  assert.match(copy, /Be respectful · No harassment or explicit content/);
   assert.doesNotMatch(source, /under-18|minors mode|NSFW|18\+|dating site/i);
 });
 

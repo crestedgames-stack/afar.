@@ -1,7 +1,7 @@
 import { COUNTRIES, countryMatches, countryName, flagEmoji, normalizeCountryCodes } from "../countries.ts";
-import { LANGUAGES, connectionLabel, languageName, matchLanguage } from "../languages.ts";
-import { SAFETY_NOTE } from "../copy.ts";
+import { LANGUAGES, languageName, matchLanguage } from "../languages.ts";
 import { detectSourceLanguage } from "../detect.ts";
+import { endonym, isRtl, t, translateError, translateSystem, uiLanguage, type MessageKey } from "../i18n.ts";
 import { createMyMemoryTranslator, DEFAULT_TRANSLATE_EMAIL, shouldClientTranslate, translationLanguage } from "../mymemory.ts";
 import { translateVisitorText } from "../visitor-translate.ts";
 import {
@@ -74,7 +74,6 @@ let translateSession = "";
 const browserTranslator = createMyMemoryTranslator({ contactEmail: () => translateEmail });
 let safetyShown = false;
 let partnerLanguage = "";
-let partnerLanguageName = "";
 let questionCooldown = false;
 let questionTimer = 0;
 let theme = loadTheme();
@@ -109,6 +108,23 @@ let reportOpen = false;
 let reportBackdrop: HTMLElement | null = null;
 let landingNote = "";
 
+function phrase(key: MessageKey, vars?: Record<string, string | number>): string {
+  return t(selectedLanguage, key, vars);
+}
+
+function applyDocumentLanguage() {
+  const lang = uiLanguage(selectedLanguage);
+  document.documentElement.lang = lang;
+  document.documentElement.dir = isRtl(selectedLanguage) ? "rtl" : "ltr";
+}
+
+function connectedSentence(): string {
+  const other = partnerLanguage && partnerLanguage !== selectedLanguage ? endonym(partnerLanguage) : "";
+  if (other) return phrase("connectedFrom", { country: countryLabel, language: other });
+  return phrase("connected", { country: countryLabel });
+}
+
+applyDocumentLanguage();
 applyTheme(theme);
 document.addEventListener("click", (event) => {
   if (!(event.target instanceof Node)) return;
@@ -153,7 +169,7 @@ function buildLanguageField(): HTMLElement {
   const field = el("div", "field");
   const label = el("label", "field-label");
   label.htmlFor = "language";
-  label.textContent = "Your language";
+  label.textContent = phrase("yourLanguage");
   const select = document.createElement("select");
   select.id = "language";
   select.className = "language";
@@ -161,16 +177,19 @@ function buildLanguageField(): HTMLElement {
   for (const language of LANGUAGES) {
     const option = document.createElement("option");
     option.value = language.code;
-    option.textContent = language.label;
+    option.textContent = endonym(language.code);
     option.selected = language.code === selectedLanguage;
     select.append(option);
   }
   select.addEventListener("change", () => {
     selectedLanguage = matchLanguage(select.value) ?? "en";
     storageSet(LANGUAGE_KEY, selectedLanguage);
+    applyDocumentLanguage();
+    if (phase === "landing") showLanding();
+    else updateChrome();
   });
   const hint = el("p", "hint");
-  hint.textContent = "Chats can be translated into this language.";
+  hint.textContent = phrase("languageHint");
   field.append(label, select, hint);
   return field;
 }
@@ -213,8 +232,9 @@ function applyTheme(next: ThemeChoice) {
 function paintThemeButtons() {
   const other = resolvedTheme() === "dark" ? "light" : "dark";
   for (const button of Array.from(document.querySelectorAll<HTMLButtonElement>("[data-theme-toggle]"))) {
-    button.textContent = other === "dark" ? "Dark" : "Light";
-    button.setAttribute("aria-label", `Switch to ${other} theme`);
+    const label = other === "dark" ? phrase("themeDark") : phrase("themeLight");
+    button.textContent = label;
+    button.setAttribute("aria-label", phrase("switchTheme", { theme: label }));
   }
 }
 
@@ -228,7 +248,6 @@ function showLanding() {
   phase = "landing";
   chat = null;
   partnerLanguage = "";
-  partnerLanguageName = "";
   resetQuestionCooldown();
   closeReport();
   view.replaceChildren(buildLanding());
@@ -241,16 +260,16 @@ function buildLanding(): HTMLElement {
   const title = el("h1", "wordmark");
   title.textContent = "Afar";
   const lede = el("p", "lede");
-  lede.textContent = "A text chat with a stranger from anywhere.";
+  lede.textContent = phrase("lede");
   const label = el("label", "field-label");
   label.htmlFor = "country-button";
-  label.textContent = "Your country";
+  label.textContent = phrase("yourCountry");
   const combo = buildCountryCombo();
   const hint = el("p", "hint");
-  hint.textContent = "Where you're from. Shown to the stranger you match with.";
+  hint.textContent = phrase("countryHint");
   const chatWith = buildPreferredPicker();
   const languageField = buildLanguageField();
-  const start = button("Start chatting", "btn primary");
+  const start = button(phrase("start"), "btn primary");
   start.dataset.testid = "start";
   start.disabled = selected === null;
   start.addEventListener("click", () => {
@@ -260,10 +279,10 @@ function buildLanding(): HTMLElement {
   });
   const safety = el("p", "hint safety-note");
   safety.dataset.testid = "safety-note";
-  safety.textContent = SAFETY_NOTE;
+  safety.textContent = phrase("safety");
   const guidelines = el("p", "guidelines");
   guidelines.dataset.testid = "guidelines";
-  guidelines.textContent = "Be respectful · No harassment or explicit content";
+  guidelines.textContent = phrase("guidelines");
   const note = el("p", "hint");
   note.dataset.testid = "landing-note";
   note.textContent = landingNote;
@@ -272,8 +291,8 @@ function buildLanding(): HTMLElement {
   const footer = el("div", "footer-row");
   onlineEl = el("p", "online");
   onlineEl.dataset.testid = "online";
-  onlineEl.textContent = onlineCount === null ? "" : `${onlineCount} online`;
-  const themeBtn = button("Theme", "btn ghost");
+  onlineEl.textContent = onlineCount === null ? "" : phrase("online", { count: onlineCount });
+  const themeBtn = button(phrase("theme"), "btn ghost");
   themeBtn.dataset.themeToggle = "true";
   themeBtn.dataset.testid = "theme";
   themeBtn.addEventListener("click", cycleTheme);
@@ -297,8 +316,8 @@ function buildCountryCombo(): HTMLElement {
   const search = document.createElement("input");
   search.className = "search-input";
   search.type = "search";
-  search.placeholder = "Search countries";
-  search.setAttribute("aria-label", "Search countries");
+  search.placeholder = phrase("searchCountries");
+  search.setAttribute("aria-label", phrase("searchCountriesAria"));
   search.autocomplete = "off";
   search.dataset.testid = "country-search";
   const list = el("ul", "country-list");
@@ -316,7 +335,7 @@ function buildCountryCombo(): HTMLElement {
     }
     if (options.length === 0) {
       const empty = el("li", "quiet");
-      empty.textContent = "No matches";
+      empty.textContent = phrase("noMatches");
       list.append(empty);
       return;
     }
@@ -406,7 +425,7 @@ function paintCountryButton() {
   flag.textContent = selected ? flagEmoji(selected) : "🌐";
   flag.setAttribute("aria-hidden", "true");
   const text = el("span", "");
-  text.textContent = selected ? countryName(selected) : "Choose a country";
+  text.textContent = selected ? countryName(selected) : phrase("chooseCountry");
   name.append(flag, text);
   const caret = el("span", "caret");
   caret.textContent = "▾";
@@ -426,10 +445,10 @@ function buildPreferredPicker(): HTMLElement {
   const field = el("div", "field");
   const label = el("label", "field-label");
   label.htmlFor = "preferred-search";
-  label.textContent = "Chat with";
+  label.textContent = phrase("chatWith");
   const intro = el("p", "hint field-hint");
   intro.id = "preferred-intro";
-  intro.textContent = "Who you'd like to chat with. Anywhere is the default.";
+  intro.textContent = phrase("chatWithIntro");
 
   const wrap = el("div", "pref");
   preferredWrap = wrap;
@@ -441,8 +460,8 @@ function buildPreferredPicker(): HTMLElement {
   search.className = "search-input";
   search.id = "preferred-search";
   search.type = "search";
-  search.placeholder = "Add a country";
-  search.setAttribute("aria-label", "Add a country to chat with");
+  search.placeholder = phrase("addCountry");
+  search.setAttribute("aria-label", phrase("addCountryAria"));
   search.setAttribute("aria-describedby", "preferred-intro");
   search.setAttribute("aria-controls", "preferred-list");
   search.setAttribute("aria-expanded", "false");
@@ -458,7 +477,7 @@ function buildPreferredPicker(): HTMLElement {
   list.id = "preferred-list";
   list.setAttribute("role", "listbox");
   list.setAttribute("aria-multiselectable", "true");
-  list.setAttribute("aria-label", "Countries you want to chat with");
+  list.setAttribute("aria-label", phrase("preferredListAria"));
   panel.append(list);
 
   let highlight = 0;
@@ -466,11 +485,11 @@ function buildPreferredPicker(): HTMLElement {
   const paint = () => {
     chips.replaceChildren();
     const anywhere = preferred.length === 0;
-    clearBtn.textContent = anywhere ? "Anywhere" : "Clear";
+    clearBtn.textContent = anywhere ? phrase("anywhere") : phrase("clear");
     clearBtn.setAttribute("aria-pressed", anywhere ? "true" : "false");
     clearBtn.setAttribute(
       "aria-label",
-      anywhere ? "Chat with anywhere" : "Clear selected countries and chat with anywhere",
+      anywhere ? phrase("anywhereAll") : phrase("clear"),
     );
     if (anywhere) {
       const chip = el("span", "chip anywhere");
@@ -479,7 +498,7 @@ function buildPreferredPicker(): HTMLElement {
       flag.textContent = "🌐";
       flag.setAttribute("aria-hidden", "true");
       const text = el("span", "");
-      text.textContent = "Anywhere · all countries";
+      text.textContent = phrase("anywhereAll");
       chip.append(flag, text);
       chips.append(chip);
       return;
@@ -495,7 +514,7 @@ function buildPreferredPicker(): HTMLElement {
       text.textContent = countryName(code);
       const remove = button("×", "chip-remove");
       remove.dataset.testid = "preferred-remove";
-      remove.setAttribute("aria-label", `Remove ${countryName(code)}`);
+      remove.setAttribute("aria-label", phrase("removeCountry", { name: countryName(code) }));
       remove.addEventListener("click", () => {
         preferred = preferred.filter((item) => item !== code);
         savePreferred(preferred);
@@ -516,7 +535,7 @@ function buildPreferredPicker(): HTMLElement {
     }
     const rows: HTMLButtonElement[] = [];
     if (!query.trim()) {
-      const choice = button("Anywhere — all countries", "country-option");
+      const choice = button(phrase("anywhereAll"), "country-option");
       choice.dataset.testid = "preferred-anywhere-option";
       choice.setAttribute("role", "option");
       choice.setAttribute("aria-selected", preferred.length === 0 ? "true" : "false");
@@ -531,7 +550,7 @@ function buildPreferredPicker(): HTMLElement {
     }
     if (options.length === 0 && query.trim()) {
       const empty = el("li", "quiet");
-      empty.textContent = "No matches";
+      empty.textContent = phrase("noMatches");
       list.append(empty);
       return;
     }
@@ -632,7 +651,7 @@ function buildPreferredPicker(): HTMLElement {
   row.append(search, clearBtn);
   wrap.append(chips, row, panel);
   const hint = el("p", "hint");
-  hint.textContent = "Anywhere matches every country and keeps the largest pool. Add one or more countries to narrow it. You match only when you each accept the other's country.";
+  hint.textContent = phrase("preferredHint");
   field.append(label, intro, wrap, hint);
   paint();
   return field;
@@ -677,11 +696,11 @@ function buildChat(): ChatUi {
   const status = el("p", "status");
   status.dataset.testid = "status";
   status.setAttribute("aria-live", "polite");
-  const translateBtn = button("Translate", "btn ghost translate-toggle");
+  const translateBtn = button(phrase("translateOn"), "btn ghost translate-toggle");
   translateBtn.dataset.testid = "auto-translate";
   translateBtn.hidden = true;
   translateBtn.addEventListener("click", onToggleTranslate);
-  const changeBtn = button("Change countries", "linkish");
+  const changeBtn = button(phrase("changeCountries"), "linkish");
   changeBtn.dataset.testid = "change-country";
   changeBtn.addEventListener("click", () => {
     send({ type: "leave" });
@@ -690,13 +709,13 @@ function buildChat(): ChatUi {
   statusLine.append(status, translateBtn);
   statusBlock.append(statusLine, changeBtn);
   const actions = el("div", "actions");
-  const themeBtn = button("Theme", "btn ghost");
+  const themeBtn = button(phrase("theme"), "btn ghost");
   themeBtn.dataset.themeToggle = "true";
   themeBtn.addEventListener("click", cycleTheme);
-  const reportBtn = button("Report", "btn ghost");
+  const reportBtn = button(phrase("report"), "btn ghost");
   reportBtn.dataset.testid = "report";
   reportBtn.addEventListener("click", openReport);
-  const skipBtn = button("Skip", "btn");
+  const skipBtn = button(phrase("skip"), "btn");
   skipBtn.dataset.testid = "skip";
   skipBtn.addEventListener("click", onSkipClick);
   actions.append(themeBtn, reportBtn, skipBtn);
@@ -714,7 +733,7 @@ function buildChat(): ChatUi {
   const composerWrap = el("div", "composer-wrap");
   const counter = el("p", "counter");
   const tools = el("div", "composer-tools");
-  const questionBtn = button("New question", "btn ghost new-question");
+  const questionBtn = button(phrase("newQuestion"), "btn ghost new-question");
   questionBtn.dataset.testid = "new-question";
   questionBtn.disabled = true;
   questionBtn.addEventListener("click", onNewQuestion);
@@ -726,9 +745,9 @@ function buildChat(): ChatUi {
   input.maxLength = MESSAGE_MAX;
   input.autocomplete = "off";
   input.enterKeyHint = "send";
-  input.setAttribute("aria-label", "Message");
+  input.setAttribute("aria-label", phrase("messageAria"));
   input.dataset.testid = "message-input";
-  const sendBtn = button("Send", "btn primary");
+  const sendBtn = button(phrase("send"), "btn primary");
   sendBtn.dataset.testid = "send";
   sendBtn.type = "submit";
   form.append(input, sendBtn);
@@ -846,35 +865,31 @@ function updateChrome() {
   chat.changeBtn.hidden = phase === "chat";
   chat.reportBtn.hidden = !(canReport && !reportSent && (phase === "chat" || phase === "ended"));
   chat.skipBtn.hidden = phase === "searching";
-  chat.skipBtn.textContent = phase === "ended" ? "Next" : skipArmed ? "Sure?" : "Skip";
+  chat.skipBtn.textContent = phase === "ended" ? phrase("next") : skipArmed ? phrase("sure") : phrase("skip");
   chat.skipBtn.classList.toggle("armed", skipArmed && phase === "chat");
-  chat.skipBtn.setAttribute("aria-label", phase === "ended" ? "Next stranger" : skipArmed ? "Sure? Skip this chat" : "Skip");
+  chat.skipBtn.setAttribute("aria-label", phase === "ended" ? phrase("nextAria") : skipArmed ? phrase("sureSkipAria") : phrase("skipAria"));
   chat.sureHint.hidden = !(skipArmed && phase === "chat");
-  chat.sureHint.textContent = "Click again to skip";
+  chat.sureHint.textContent = phrase("clickAgain");
   chat.input.disabled = phase !== "chat";
-  chat.input.placeholder = phase === "chat" ? "Write a message" : phase === "ended" ? "Chat ended" : "Looking for a stranger…";
+  chat.input.placeholder = phase === "chat" ? phrase("writeMessage") : phase === "ended" ? phrase("chatEnded") : phrase("looking");
   chat.sendBtn.disabled = phase !== "chat" || chat.input.value.trim().length === 0;
   chat.questionBtn.disabled = phase !== "chat" || questionCooldown;
   const differentLanguage = phase === "chat" && partnerLanguage !== "" && partnerLanguage !== selectedLanguage;
   chat.translateBtn.hidden = !differentLanguage;
   chat.translateBtn.classList.toggle("translate-on", differentLanguage && autoTranslate);
+  chat.translateBtn.textContent = autoTranslate ? phrase("translateOn") : phrase("translateOff");
   chat.translateBtn.setAttribute("aria-pressed", autoTranslate ? "true" : "false");
-  chat.translateBtn.setAttribute("aria-label", autoTranslate ? "Auto-translate is on" : "Auto-translate is off");
+  chat.translateBtn.setAttribute("aria-label", autoTranslate ? phrase("translateOn") : phrase("translateOff"));
   chat.typing.hidden = !(partnerTyping && phase === "chat");
-  chat.typing.textContent = partnerTyping && phase === "chat" ? "Stranger is typing…" : "";
+  chat.typing.textContent = partnerTyping && phase === "chat" ? phrase("typing") : "";
 }
 
 function headerText(): string {
-  if (phase === "searching") return "Looking for a stranger…";
-  if (phase === "chat") {
-    const other = partnerLanguage && partnerLanguage !== selectedLanguage && partnerLanguageName
-      ? partnerLanguageName
-      : null;
-    return connectionLabel(countryLabel, other);
-  }
-  if (endReason === "report") return "Report sent";
-  if (endReason === "you") return "You disconnected";
-  return "Stranger disconnected";
+  if (phase === "searching") return phrase("looking");
+  if (phase === "chat") return connectedSentence();
+  if (endReason === "report") return phrase("reportSent");
+  if (endReason === "you") return phrase("youDisconnected");
+  return phrase("strangerDisconnected");
 }
 
 function clearLines() {
@@ -974,7 +989,7 @@ function presentIncoming(line: ChatLine, requested: boolean) {
 
 function translatingNote(): HTMLParagraphElement {
   const note = el("p", "translating-note");
-  note.textContent = "translating…";
+  note.textContent = phrase("translating");
   return note;
 }
 
@@ -983,7 +998,7 @@ function renderLine(line: ChatLine): HTMLElement {
     const node = el("p", "system");
     node.dataset.from = "system";
     if (line.safety) node.dataset.testid = "chat-safety";
-    node.textContent = line.text;
+    node.textContent = line.safety ? phrase("safety") : translateSystem(selectedLanguage, line.text);
     return node;
   }
   if (line.from === "icebreaker") {
@@ -991,7 +1006,7 @@ function renderLine(line: ChatLine): HTMLElement {
     node.dataset.from = "icebreaker";
     node.dataset.testid = "icebreaker";
     const kicker = el("p", "icebreaker-label");
-    kicker.textContent = line.label || "Icebreaker";
+    kicker.textContent = line.label ? translateSystem(selectedLanguage, line.label) : phrase("icebreaker");
     const prompt = el("p", "icebreaker-text");
     prompt.dir = "auto";
     const translated = Boolean(line.translatedText && line.translatedText !== line.text);
@@ -1034,10 +1049,9 @@ function renderLine(line: ChatLine): HTMLElement {
 
 function translationToggle(line: ChatLine): HTMLButtonElement {
   const showingTranslation = Boolean(line.translatedText) && line.showOriginal !== true;
-  const name = languageName(line.sourceLanguage ?? "");
-  const from = name || "another language";
+  const name = endonym(line.sourceLanguage ?? "") || languageName(line.sourceLanguage ?? "");
   const control = button(
-    showingTranslation ? `Translated from ${from} · Show original` : `Translated from ${from} · Show translation`,
+    phrase(showingTranslation ? "showOriginal" : "showTranslation", { language: name }),
     "translate-note",
   );
   control.dataset.testid = "translation-toggle";
@@ -1059,14 +1073,14 @@ function openReport() {
   dialog.setAttribute("aria-labelledby", "report-title");
   const title = el("h2", "");
   title.id = "report-title";
-  title.textContent = "Report this chat";
+  title.textContent = phrase("reportTitle");
   const copy = el("p", "quiet");
-  copy.textContent = "This ends the conversation and sends it to the site owner.";
+  copy.textContent = phrase("reportCopy");
   const reasons = document.createElement("fieldset");
   reasons.className = "reasons";
   const legend = document.createElement("legend");
   legend.className = "field-label";
-  legend.textContent = "Reason";
+  legend.textContent = phrase("reason");
   reasons.append(legend);
   for (const reason of REPORT_REASONS) {
     const label = document.createElement("label");
@@ -1075,31 +1089,31 @@ function openReport() {
     radio.name = "reason";
     radio.value = reason.id;
     const text = el("span", "");
-    text.textContent = reason.label;
+    text.textContent = phrase(reason.id === "spam" ? "reasonSpam" : reason.id === "harassment" ? "reasonHarassment" : reason.id === "inappropriate" ? "reasonInappropriate" : "reasonOther");
     label.append(radio, text);
     reasons.append(label);
   }
   const noteLabel = el("label", "field-label");
   noteLabel.htmlFor = "report-note";
-  noteLabel.textContent = "Note, optional";
+  noteLabel.textContent = phrase("noteOptional");
   const note = document.createElement("textarea");
   note.id = "report-note";
   note.maxLength = NOTE_MAX;
   note.rows = 3;
-  note.placeholder = "What happened?";
+  note.placeholder = phrase("whatHappened");
   note.dataset.testid = "report-note";
   const error = el("p", "form-error");
   error.hidden = true;
   const actions = el("div", "dialog-actions");
-  const cancel = button("Cancel", "btn ghost");
+  const cancel = button(phrase("cancel"), "btn ghost");
   cancel.addEventListener("click", closeReport);
-  const submit = button("Submit report", "btn danger");
+  const submit = button(phrase("submitReport"), "btn danger");
   submit.dataset.testid = "report-submit";
   submit.addEventListener("click", () => {
     const picked = reasons.querySelector<HTMLInputElement>("input:checked")?.value;
     if (!picked) {
       error.hidden = false;
-      error.textContent = "Choose a reason.";
+      error.textContent = phrase("chooseReason");
       return;
     }
     submit.disabled = true;
@@ -1172,7 +1186,7 @@ function connectSocket() {
   socket.addEventListener("close", (event) => {
     if (ws === socket) ws = null;
     if (banned || event.code === 4003) {
-      showBanned("You can't connect right now. Try again later.");
+      showBanned(phrase("banned"));
       return;
     }
     if (opened && phase === "chat") {
@@ -1182,10 +1196,10 @@ function connectSocket() {
       canReport = !reportSent;
       stopTyping();
       disarmSkip();
-      addLine({ from: "system", text: "You disconnected" });
+      addLine({ from: "system", text: phrase("youDisconnected") });
       updateChrome();
     } else if (opened && phase === "searching") {
-      landingNote = "You disconnected";
+      landingNote = phrase("youDisconnected");
       showLanding();
     }
     scheduleReconnect();
@@ -1229,7 +1243,7 @@ function onServer(message: ServerMessage) {
   if (banned) return;
   if (message.type === "online") {
     onlineCount = message.count;
-    if (onlineEl) onlineEl.textContent = `${message.count} online`;
+    if (onlineEl) onlineEl.textContent = phrase("online", { count: message.count });
     return;
   }
   if (message.type === "status") {
@@ -1247,7 +1261,6 @@ function onServer(message: ServerMessage) {
       canReport = false;
       partnerTyping = false;
       partnerLanguage = "";
-      partnerLanguageName = "";
       disarmSkip();
       stopTyping();
       resetQuestionCooldown();
@@ -1262,12 +1275,11 @@ function onServer(message: ServerMessage) {
       canReport = true;
       reportSent = false;
       partnerLanguage = message.language ?? "";
-      partnerLanguageName = message.languageName ?? "";
       ensureChat();
       updateChrome();
       if (!safetyShown) {
         safetyShown = true;
-        addLine({ from: "system", text: SAFETY_NOTE, safety: true });
+        addLine({ from: "system", text: phrase("safety"), safety: true });
       }
       if (!reportOpen) chat?.input.focus();
       return;
@@ -1291,7 +1303,11 @@ function onServer(message: ServerMessage) {
   }
   if (message.type === "system") {
     ensureChat();
-    addLine({ from: "system", text: message.text });
+    if (message.text.startsWith("Connected with a stranger")) {
+      addLine({ from: "system", text: connectedSentence() });
+      return;
+    }
+    addLine({ from: "system", text: translateSystem(selectedLanguage, message.text) });
     return;
   }
   if (message.type === "chat") {
@@ -1342,11 +1358,12 @@ function onServer(message: ServerMessage) {
         chat.input.value = lastSent;
       }
     }
+    const shownError = translateError(selectedLanguage, message.code, message.text);
     if (reportOpen && ["report_failed", "note", "bad_reason", "no_session", "already_reported", "report_limit"].includes(message.code)) {
-      setReportError(message.text);
+      setReportError(shownError);
     }
     ensureChat();
-    addLine({ from: "system", text: message.text });
+    addLine({ from: "system", text: shownError });
     updateChrome();
   }
 }
@@ -1356,7 +1373,7 @@ function showBanned(text: string) {
   window.clearTimeout(reconnectTimer);
   closeReport();
   chat = null;
-  document.title = "You can't connect right now · Afar";
+  document.title = `${phrase("banned").replace(/\.$/, "")} · Afar`;
   ws?.close();
   const main = el("main", "landing");
   const card = el("div", "card");
