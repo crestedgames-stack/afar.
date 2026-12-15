@@ -174,7 +174,7 @@ button { cursor: pointer; }
   background: var(--bg-raised);
   border-radius: 0.9rem;
   padding: 0.85rem 0.95rem;
-  text-align: left;
+  text-align: start;
 }
 
 .country-trigger {
@@ -224,7 +224,7 @@ button { cursor: pointer; }
   background: transparent;
   border-radius: 0.7rem;
   padding: 0.62rem 0.7rem;
-  text-align: left;
+  text-align: start;
 }
 
 .country-option[aria-selected="true"],
@@ -269,12 +269,13 @@ button { cursor: pointer; }
   border: 1px solid var(--line);
   background: var(--bg-raised);
   border-radius: 999px;
-  padding: 0.28rem 0.35rem 0.28rem 0.7rem;
+  padding-block: 0.28rem;
+  padding-inline: 0.7rem 0.35rem;
   font-size: 0.92rem;
 }
 
 .chip.anywhere {
-  padding-right: 0.75rem;
+  padding-inline-end: 0.75rem;
   background: color-mix(in srgb, var(--accent) 14%, var(--bg-raised));
   border-color: transparent;
 }
@@ -313,7 +314,7 @@ button { cursor: pointer; }
 }
 
 .country-option .check {
-  margin-left: auto;
+  margin-inline-start: auto;
   color: var(--accent);
   font-weight: 600;
 }
@@ -345,6 +346,9 @@ button { cursor: pointer; }
   border-radius: 999px;
   padding: 0.7rem 1rem;
   font-weight: 600;
+  white-space: normal;
+  line-height: 1.25;
+  text-align: center;
 }
 
 .btn.primary {
@@ -602,7 +606,7 @@ button { cursor: pointer; }
 
 .counter {
   position: absolute;
-  right: 5.5rem;
+  inset-inline-end: 5.5rem;
   bottom: calc(3.4rem + env(safe-area-inset-bottom));
   margin: 0;
   font-size: 0.75rem;
@@ -617,7 +621,7 @@ button { cursor: pointer; }
 .sure-hint {
   margin: 0;
   padding: 0 1rem;
-  text-align: right;
+  text-align: end;
   color: var(--danger);
   font-size: 0.8rem;
 }
@@ -781,7 +785,7 @@ code {
   }
   .logo { grid-area: logo; }
   .actions { grid-area: actions; }
-  .status-block { grid-area: status; text-align: left; }
+  .status-block { grid-area: status; text-align: start; }
   .status-line { justify-content: flex-start; }
 }
 

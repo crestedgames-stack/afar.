@@ -10,6 +10,7 @@ export const LANGUAGES = [
   { code: "it", label: "Italian" },
   { code: "ru", label: "Russian" },
   { code: "ar", label: "Arabic" },
+  { code: "fa", label: "Persian" },
   { code: "hi", label: "Hindi" },
   { code: "nl", label: "Dutch" },
   { code: "pl", label: "Polish" },
@@ -43,7 +44,6 @@ export function normalizeLanguage(input: unknown): LanguageCode {
 const EXTRA_NAMES: Record<string, string> = {
   he: "Hebrew",
   el: "Greek",
-  fa: "Persian",
 };
 
 export function languageName(code: string): string {
