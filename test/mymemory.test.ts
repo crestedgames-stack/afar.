@@ -67,7 +67,7 @@ test("MyMemory translations are cached and repeated greetings do not call again"
     assert.equal(url.pathname, "/get");
     assert.equal(url.searchParams.get("langpair"), "en|es");
     assert.equal(url.searchParams.get("q"), "hello");
-    assert.equal(url.searchParams.get("de"), null);
+    assert.equal(url.searchParams.get("de"), "solarmagnet50@mail.grokbot.com");
     return memory("hola");
   };
   const translator = createMyMemoryTranslator({ fetchImpl });
@@ -124,24 +124,24 @@ test("timeouts, errors, quota warnings, and identical text fall back to the orig
     });
   });
   const timed = createMyMemoryTranslator({ fetchImpl: hang, timeoutMs: 20 });
-  assert.deepEqual(await timed.translate("hello", "en", "es"), { text: "hello", translated: false });
+  assert.deepEqual(await timed.translate("hello", "en", "es"), { text: "hello", translated: false, fallback: true });
 
   const broken = createMyMemoryTranslator({
     fetchImpl: async () => {
       throw new Error("offline");
     },
   });
-  assert.deepEqual(await broken.translate("hello", "en", "es"), { text: "hello", translated: false });
+  assert.deepEqual(await broken.translate("hello", "en", "es"), { text: "hello", translated: false, fallback: true });
 
   const http = createMyMemoryTranslator({
     fetchImpl: async () => new Response("nope", { status: 503 }),
   });
-  assert.deepEqual(await http.translate("hello", "en", "es"), { text: "hello", translated: false });
+  assert.deepEqual(await http.translate("hello", "en", "es"), { text: "hello", translated: false, fallback: true });
 
   const garbage = createMyMemoryTranslator({
     fetchImpl: async () => new Response("not-json", { status: 200, headers: { "content-type": "application/json" } }),
   });
-  assert.deepEqual(await garbage.translate("hello", "en", "es"), { text: "hello", translated: false });
+  assert.deepEqual(await garbage.translate("hello", "en", "es"), { text: "hello", translated: false, fallback: true });
 
   const quota = createMyMemoryTranslator({
     fetchImpl: async () => memory("MYMEMORY WARNING: YOU USED ALL AVAILABLE FREE TRANSLATIONS FOR TODAY", {
@@ -149,17 +149,17 @@ test("timeouts, errors, quota warnings, and identical text fall back to the orig
       responseStatus: 429,
     }),
   });
-  assert.deepEqual(await quota.translate("hello", "en", "es"), { text: "hello", translated: false });
+  assert.deepEqual(await quota.translate("hello", "en", "es"), { text: "hello", translated: false, fallback: true });
 
   const warningOnly = createMyMemoryTranslator({
     fetchImpl: async () => memory("MYMEMORY WARNING: quota"),
   });
-  assert.deepEqual(await warningOnly.translate("hello", "en", "es"), { text: "hello", translated: false });
+  assert.deepEqual(await warningOnly.translate("hello", "en", "es"), { text: "hello", translated: false, fallback: true });
 
   const details = createMyMemoryTranslator({
     fetchImpl: async () => memory("hola", { responseDetails: "MYMEMORY WARNING: quota" }),
   });
-  assert.deepEqual(await details.translate("hello", "en", "es"), { text: "hello", translated: false });
+  assert.deepEqual(await details.translate("hello", "en", "es"), { text: "hello", translated: false, fallback: true });
 
   let identicalCalls = 0;
   const identical = createMyMemoryTranslator({
@@ -168,7 +168,30 @@ test("timeouts, errors, quota warnings, and identical text fall back to the orig
       return memory("hello");
     },
   });
-  assert.deepEqual(await identical.translate("hello", "en", "fr"), { text: "hello", translated: false });
-  assert.deepEqual(await identical.translate("hello", "en", "fr"), { text: "hello", translated: false });
+  assert.deepEqual(await identical.translate("hello", "en", "fr"), { text: "hello", translated: false, fallback: true });
+  assert.deepEqual(await identical.translate("hello", "en", "fr"), { text: "hello", translated: false, fallback: true });
   assert.equal(identicalCalls, 2);
+});
+
+test("the contact email is sent on every request and can be overridden", async () => {
+  let seen = "";
+  const translator = createMyMemoryTranslator({
+    contactEmail: " owner@example.com ",
+    fetchImpl: async (input) => {
+      seen = new URL(String(input)).searchParams.get("de") ?? "";
+      return memory("hola");
+    },
+  });
+  await translator.translate("hello", "en", "es");
+  assert.equal(seen, "owner@example.com");
+  let fallbackEmail = "";
+  const fallback = createMyMemoryTranslator({
+    contactEmail: "not-an-email",
+    fetchImpl: async (input) => {
+      fallbackEmail = new URL(String(input)).searchParams.get("de") ?? "";
+      return memory("hola");
+    },
+  });
+  await fallback.translate("hi", "en", "fr");
+  assert.equal(fallbackEmail, "solarmagnet50@mail.grokbot.com");
 });

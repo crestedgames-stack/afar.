@@ -40,8 +40,14 @@ export function normalizeLanguage(input: unknown): LanguageCode {
   return matchLanguage(input) ?? "en";
 }
 
+const EXTRA_NAMES: Record<string, string> = {
+  he: "Hebrew",
+  el: "Greek",
+  fa: "Persian",
+};
+
 export function languageName(code: string): string {
-  return LANGUAGES.find((language) => language.code === code)?.label ?? code;
+  return LANGUAGES.find((language) => language.code === code)?.label ?? EXTRA_NAMES[code] ?? code;
 }
 
 /** Same-language chats keep the original country line. A different language is named beside the country. */

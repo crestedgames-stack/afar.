@@ -1,6 +1,9 @@
 import { COUNTRIES, countryMatches, countryName, flagEmoji, normalizeCountryCodes } from "../countries.ts";
 import { LANGUAGES, connectionLabel, languageName, matchLanguage } from "../languages.ts";
-import { createMyMemoryTranslator, shouldClientTranslate } from "../mymemory.ts";
+import { SAFETY_NOTE } from "../copy.ts";
+import { detectSourceLanguage } from "../detect.ts";
+import { createMyMemoryTranslator, DEFAULT_TRANSLATE_EMAIL, shouldClientTranslate, translationLanguage } from "../mymemory.ts";
+import { translateVisitorText } from "../visitor-translate.ts";
 import {
   MESSAGE_MAX,
   NOTE_MAX,
@@ -22,6 +25,7 @@ type EndReason = "partner" | "you" | "report";
 interface ChatLine {
   from: "you" | "stranger" | "system" | "icebreaker";
   text: string;
+  safety?: boolean;
   label?: string;
   translatedText?: string;
   sourceLanguage?: string;
@@ -59,7 +63,16 @@ let selectedLanguage = loadLanguage();
 let autoTranslate = true;
 let clientTranslateMode: boolean | null = null;
 let chatEpoch = 0;
-const browserTranslator = createMyMemoryTranslator();
+function readTranslateEmail(): string {
+  const meta = document.querySelector("meta[name=\"afar-translate-email\"]")?.getAttribute("content")?.trim() ?? "";
+  if (meta.includes("@") && !meta.includes("__AFAR")) return meta;
+  return DEFAULT_TRANSLATE_EMAIL;
+}
+
+let translateEmail = readTranslateEmail();
+let translateSession = "";
+const browserTranslator = createMyMemoryTranslator({ contactEmail: () => translateEmail });
+let safetyShown = false;
 let partnerLanguage = "";
 let partnerLanguageName = "";
 let questionCooldown = false;
@@ -211,6 +224,7 @@ function cycleTheme() {
 
 function showLanding() {
   chatEpoch += 1;
+  safetyShown = false;
   phase = "landing";
   chat = null;
   partnerLanguage = "";
@@ -244,6 +258,9 @@ function buildLanding(): HTMLElement {
     start.disabled = true;
     begin(selected);
   });
+  const safety = el("p", "hint safety-note");
+  safety.dataset.testid = "safety-note";
+  safety.textContent = SAFETY_NOTE;
   const guidelines = el("p", "guidelines");
   guidelines.dataset.testid = "guidelines";
   guidelines.textContent = "Be respectful · No harassment or explicit content";
@@ -261,7 +278,7 @@ function buildLanding(): HTMLElement {
   themeBtn.dataset.testid = "theme";
   themeBtn.addEventListener("click", cycleTheme);
   footer.append(onlineEl, themeBtn);
-  card.append(title, lede, label, combo, hint, languageField, chatWith, start, guidelines, note, footer);
+  card.append(title, lede, label, combo, hint, languageField, chatWith, start, safety, guidelines, note, footer);
   main.append(card);
   return main;
 }
@@ -897,24 +914,60 @@ function browserShouldTranslate(requested: boolean, line: ChatLine): boolean {
   });
 }
 
+function wantsBrowserTranslation(requested: boolean, line: ChatLine): boolean {
+  if (clientTranslateMode === false || !requested || !autoTranslate) return false;
+  const sender = line.sourceLanguage ?? "en";
+  const target = line.targetLanguage ?? "";
+  const detected = detectSourceLanguage(line.text, sender);
+  if (!detected.latin && translationLanguage(detected.code) === translationLanguage(target)) return false;
+  if (!detected.latin) line.sourceLanguage = detected.code;
+  return browserShouldTranslate(true, {
+    ...line,
+    sourceLanguage: detected.latin ? sender : detected.code,
+  }) || detected.latin;
+}
+
+async function askServer(text: string, source: string, target: string) {
+  if (!translateSession) return null;
+  const response = await fetch("/api/translate", {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "x-afar-session": translateSession,
+    },
+    body: JSON.stringify({ text, source, target }),
+  });
+  if (!response.ok) return null;
+  const body = await response.json() as { text?: unknown; translated?: unknown };
+  if (body.translated === true && typeof body.text === "string") return { text: body.text, translated: true };
+  return { text, translated: false };
+}
+
 function presentIncoming(line: ChatLine, requested: boolean) {
   const generation = chatEpoch;
-  if (browserShouldTranslate(requested, line)) {
+  if (wantsBrowserTranslation(requested, line)) {
     line.translating = true;
-    void browserTranslator.translate(line.text, line.sourceLanguage ?? "", line.targetLanguage ?? "")
-      .then((result) => {
-        if (generation !== chatEpoch || !lines.includes(line)) return;
-        line.translating = false;
-        if (autoTranslate && clientTranslateMode !== false && result.translated && result.text !== line.text) {
-          line.translatedText = result.text;
-        }
-        repaint(line);
-      })
-      .catch(() => {
-        if (generation !== chatEpoch || !lines.includes(line)) return;
-        line.translating = false;
-        repaint(line);
-      });
+    const sender = line.sourceLanguage ?? "en";
+    const target = line.targetLanguage ?? "";
+    void translateVisitorText({
+      text: line.text,
+      senderLanguage: sender,
+      targetLanguage: target,
+      memory: browserTranslator,
+      fallback: askServer,
+    }).then((result) => {
+      if (generation !== chatEpoch || !lines.includes(line)) return;
+      line.translating = false;
+      line.sourceLanguage = result.sourceLanguage;
+      if (autoTranslate && clientTranslateMode !== false && result.translated && result.text !== line.text) {
+        line.translatedText = result.text;
+      }
+      repaint(line);
+    }).catch(() => {
+      if (generation !== chatEpoch || !lines.includes(line)) return;
+      line.translating = false;
+      repaint(line);
+    });
   }
   addLine(line);
 }
@@ -929,6 +982,7 @@ function renderLine(line: ChatLine): HTMLElement {
   if (line.from === "system") {
     const node = el("p", "system");
     node.dataset.from = "system";
+    if (line.safety) node.dataset.testid = "chat-safety";
     node.textContent = line.text;
     return node;
   }
@@ -1163,6 +1217,11 @@ function send(message: ClientMessage) {
 }
 
 function onServer(message: ServerMessage) {
+  if (message.type === "hello") {
+    if (message.session) translateSession = message.session;
+    if (message.translateEmail.includes("@")) translateEmail = message.translateEmail;
+    return;
+  }
   if (message.type === "banned") {
     showBanned(message.text);
     return;
@@ -1181,6 +1240,7 @@ function onServer(message: ServerMessage) {
       return;
     }
     if (message.state === "searching") {
+      safetyShown = false;
       phase = "searching";
       endReason = null;
       reportSent = false;
@@ -1205,6 +1265,10 @@ function onServer(message: ServerMessage) {
       partnerLanguageName = message.languageName ?? "";
       ensureChat();
       updateChrome();
+      if (!safetyShown) {
+        safetyShown = true;
+        addLine({ from: "system", text: SAFETY_NOTE, safety: true });
+      }
       if (!reportOpen) chat?.input.focus();
       return;
     }

@@ -58,6 +58,7 @@ export interface ReportRecord extends ReportInput {
 export type EndReason = "partner" | "you" | "report";
 
 export type ServerMessage =
+  | { type: "hello"; session: string; translateEmail: string }
   | { type: "online"; count: number }
   | { type: "system"; text: string }
   | {

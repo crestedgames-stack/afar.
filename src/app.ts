@@ -4,12 +4,20 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { WebSocket, WebSocketServer } from "ws";
 import { createMailer, type EmailEnv, type Mailer } from "./email.ts";
-import { renderAdmin, renderDisabled, renderLogin, noticeFromQuery } from "./html.ts";
+import { escapeHtml, renderAdmin, renderDisabled, renderLogin, noticeFromQuery } from "./html.ts";
 import { Matchmaker } from "./matchmaker.ts";
 import { clientIp } from "./net.ts";
 import type { ServerMessage } from "./protocol.ts";
 import { openStore, type ReportStore, type StorageKind } from "./store.ts";
-import { MYMEMORY_ORIGIN } from "./mymemory.ts";
+import {
+  createMinuteLimiter,
+  GEMINI_TRANSLATE_MAX,
+  TRANSLATE_PER_MINUTE,
+  geminiApiKey,
+  geminiModel,
+  translateWithGemini,
+} from "./gemini.ts";
+import { MYMEMORY_ORIGIN, translateContactEmail, type FetchLike } from "./mymemory.ts";
 import { createTranslator, type Translator } from "./translate.ts";
 
 export interface CreateAppOptions {
@@ -21,6 +29,8 @@ export interface CreateAppOptions {
   mailer?: Mailer;
   now?: () => number;
   translator?: Translator;
+  geminiFetch?: FetchLike;
+  translatePerMinute?: number;
 }
 
 export interface RunningApp {
@@ -146,6 +156,14 @@ export async function createApp(options: CreateAppOptions): Promise<RunningApp> 
   });
   const store = opened.store;
   const now = options.now ?? (() => Date.now());
+  const translateEmail = translateContactEmail(options.env?.TRANSLATE_CONTACT_EMAIL);
+  const geminiKey = geminiApiKey({
+    GEMINI_API_KEY: options.env?.GEMINI_API_KEY,
+    GOOGLE_GENERATIVE_AI_API_KEY: options.env?.GOOGLE_GENERATIVE_AI_API_KEY,
+  });
+  const model = geminiModel({ GEMINI_MODEL: options.env?.GEMINI_MODEL });
+  const allowTranslate = createMinuteLimiter(options.translatePerMinute ?? TRANSLATE_PER_MINUTE);
+  const translateSessions = new Map<string, { ip: string; socket: WebSocket }>();
   const sessions = new Map<string, number>();
   const loginFails = new Map<string, { count: number; resetAt: number }>();
   const sockets = new Map<string, WebSocket>();
@@ -323,6 +341,10 @@ export async function createApp(options: CreateAppOptions): Promise<RunningApp> 
       applySecurity(res);
       const cache = type.startsWith("font/") || pathname === "/favicon.svg" ? "public, max-age=86400" : "no-cache";
       res.writeHead(200, { "Content-Type": type, "Cache-Control": cache });
+      if (pathname === "/" || pathname === "/index.html") {
+        res.end(body.toString("utf8").replaceAll("__AFAR_TRANSLATE_EMAIL__", escapeHtml(translateEmail)));
+        return;
+      }
       res.end(body);
     } catch {
       send(res, 404, "Not found", "text/plain; charset=utf-8");
@@ -334,6 +356,46 @@ export async function createApp(options: CreateAppOptions): Promise<RunningApp> 
     const pathname = url.pathname;
     if (req.method === "GET" && pathname === "/health") {
       sendJson(res, 200, { ok: true, connections: sockets.size });
+      return;
+    }
+    if (pathname === "/api/translate" && req.method === "POST") {
+      if (!originAllowed(req)) {
+        sendJson(res, 403, { error: "forbidden" });
+        return;
+      }
+      const token = headerValue(req.headers["x-afar-session"])?.trim() ?? "";
+      const live = translateSessions.get(token);
+      if (!token || !live || live.socket.readyState !== WebSocket.OPEN) {
+        sendJson(res, 401, { error: "no_session" });
+        return;
+      }
+      let body: { text?: unknown; source?: unknown; target?: unknown };
+      try {
+        body = JSON.parse(await readBody(req)) as { text?: unknown; source?: unknown; target?: unknown };
+      } catch {
+        sendJson(res, 400, { error: "bad_request" });
+        return;
+      }
+      const text = typeof body.text === "string" ? body.text : "";
+      const source = typeof body.source === "string" ? body.source : "";
+      const target = typeof body.target === "string" ? body.target : "";
+      if (!text.trim() || !source.trim() || !target.trim() || source.length > 16 || target.length > 16) {
+        sendJson(res, 400, { error: "bad_request" });
+        return;
+      }
+      if ([...text].length > GEMINI_TRANSLATE_MAX || !allowTranslate(live.ip, now())) {
+        sendJson(res, 200, { text, translated: false });
+        return;
+      }
+      const result = await translateWithGemini({
+        text,
+        source,
+        target,
+        apiKey: geminiKey,
+        model,
+        fetchImpl: options.geminiFetch,
+      });
+      sendJson(res, 200, result);
       return;
     }
     if (pathname === "/admin/login" && req.method === "GET") {
@@ -487,6 +549,13 @@ export async function createApp(options: CreateAppOptions): Promise<RunningApp> 
       socket.close(4003, "banned");
       return;
     }
+    const sessionToken = randomBytes(16).toString("hex");
+    translateSessions.set(sessionToken, { ip, socket });
+    socket.send(JSON.stringify({
+      type: "hello",
+      session: sessionToken,
+      translateEmail,
+    } satisfies ServerMessage));
     sockets.set(id, socket);
     broadcastOnline();
     let recent: number[] = [];
@@ -534,6 +603,7 @@ export async function createApp(options: CreateAppOptions): Promise<RunningApp> 
       }
     });
     socket.on("close", () => {
+      translateSessions.delete(sessionToken);
       const known = sockets.delete(id);
       matchmaker.disconnect(id);
       if (known) broadcastOnline();
