@@ -17,6 +17,12 @@ services:
         generateValue: true
       - key: DATABASE_URL
         sync: false
+      - key: TRANSLATE_CONTACT_EMAIL
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GEMINI_MODEL
+        sync: false
       - key: REPORT_TO_EMAIL
         sync: false
       - key: REPORT_FROM_EMAIL

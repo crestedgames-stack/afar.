@@ -35,7 +35,9 @@ Messages are plain text, capped at 500 characters. Each connection can send 8 me
 
 Each person picks a language, or Afar uses the language already set in the browser. When the two languages differ, incoming messages are translated and the original stays available under Show original. Icebreaker questions are translated when your language is not English.
 
-With no API key, that request runs in the visitor's browser through MyMemory, so each person uses their own connection. The original text shows immediately. If the request fails or takes more than a few seconds, it stays as written. Set `DEEPL_API_KEY` to translate on the server with DeepL Free instead. The browser does not call MyMemory in that case. A DeepL failure is logged on the server and the original text is delivered.
+With no DeepL key, that request runs in the visitor's browser through MyMemory, so each person uses their own connection. The browser sends `TRANSLATE_CONTACT_EMAIL` (or the built-in contact address) as MyMemory's `de` parameter. Letters pick the source language: Chinese, Japanese, Korean, Cyrillic, Arabic, and the other non-Latin scripts are recognized directly, and Latin text asks MyMemory to autodetect. The "Translated from" label uses that detected language. If MyMemory is over its limit, returns an error, or sends the text back unchanged, the browser asks this server to translate with Gemini (`GEMINI_API_KEY` or `GOOGLE_GENERATIVE_AI_API_KEY`, model `GEMINI_MODEL`, default `gemini-2.5-flash-lite`). That call only works for an open chat connection, at most 60 times a minute per IP and 1,000 characters. A missing key or a Gemini 429 leaves the original text. The original text shows immediately. If the request fails or takes more than a few seconds, it stays as written. Set `DEEPL_API_KEY` to translate on the server with DeepL Free instead. The browser does not call MyMemory in that case. A DeepL or Gemini failure is logged on the server and the original text is delivered.
+
+The landing page and the start of each chat remind people not to share personal information.
 
 ## Reports
 
@@ -87,6 +89,9 @@ A failed send is logged and does not discard the saved report.
 | `TRUST_PROXY` | Set to `1` behind Render, Fly, or another reverse proxy so bans use the visitor IP |
 | `IP_HASH_SALT` | Optional stable salt for IP hashes |
 | `DEEPL_API_KEY` | Optional. When set, the server translates with DeepL Free. When unset, each browser translates with MyMemory |
+| `TRANSLATE_CONTACT_EMAIL` | Optional email sent with MyMemory requests. Defaults to the built-in contact address |
+| `GEMINI_API_KEY` | Optional. Used when MyMemory cannot translate. `GOOGLE_GENERATIVE_AI_API_KEY` is accepted too |
+| `GEMINI_MODEL` | Optional Gemini model. Defaults to `gemini-2.5-flash-lite` |
 | `DATABASE_URL` | Optional Neon Postgres URL. When set, reports and bans are stored there. When unset or unreachable, Afar uses files in `DATA_DIR` |
 
 `GET /health` returns `{ "ok": true, "connections": N }`. The process closes open sockets on SIGTERM and SIGINT.
